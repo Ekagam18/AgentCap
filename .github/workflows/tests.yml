@@ -10,10 +10,9 @@ on:
 
 jobs:
   test:
-    name: Run pytest
+    name: pytest + lint
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -24,10 +23,87 @@ jobs:
           python-version: "3.12"
           cache: "pip"
 
+      - name: Set up OPA
+        uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt -r requirements-dev.txt
 
-      - name: Run test suite
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Run test suite (includes in-process attack suite and Rego/Python parity)
         run: python -m pytest -q
+
+  policy:
+    name: opa test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: open-policy-agent/setup-opa@v2
+        with:
+          version: latest
+      - run: opa fmt --fail -l policy/rego
+      - run: opa test policy/rego -v
+
+  ebpf:
+    name: build eBPF enforcer
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y clang llvm libbpf-dev
+      - run: make -C enforcer
+      - run: file enforcer/build/agentcap_connect.bpf.o
+
+  manifests:
+    name: validate Kubernetes manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar xz
+          sudo mv kubeconform /usr/local/bin/
+      - run: kubectl kustomize deploy/k8s/overlays/kind | kubeconform -strict -summary -ignore-missing-schemas
+      - run: kubectl kustomize deploy/k8s/overlays/eks | kubeconform -strict -summary -ignore-missing-schemas
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        image: [broker, gateway, agent, enforcer]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build ${{ matrix.image }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/docker/${{ matrix.image }}.Dockerfile
+          push: false
+          tags: agentcap/${{ matrix.image }}:ci
+
+  kind-e2e:
+    name: kind end-to-end + live attacks
+    runs-on: ubuntu-latest
+    needs: [test, docker]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: agentcap
+          config: deploy/kind/kind-config.yaml
+      - run: ./scripts/build_images.sh
+      - run: OVERLAY=kind ./scripts/deploy.sh
+      - run: ./scripts/demo.sh
+      - run: LIVE_ONLY=1 ./scripts/run_attacks.sh
