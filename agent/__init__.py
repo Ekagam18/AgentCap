@@ -1,6 +1,7 @@
-﻿"""AgentCap Python agent package."""
+"""AgentCap Python agent package."""
 
 from .client import (
+    ActionOutcome,
     AgentCapClient,
     AgentClientError,
     BrokerConnectionError,
@@ -10,6 +11,7 @@ from .client import (
 )
 
 __all__ = [
+    "ActionOutcome",
     "AgentCapClient",
     "AgentClientError",
     "BrokerConnectionError",
