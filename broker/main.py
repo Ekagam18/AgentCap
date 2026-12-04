@@ -1,4 +1,17 @@
-"""Minimal authorization broker service with task lifecycle and scoped execution."""
+"""AgentCap authorization broker: task lifecycle, one-action leases, and scoped execution.
+
+Agent-facing endpoints come in two flavours:
+
+* ``/leases`` and ``/leases/execute`` authenticate the agent directly with its API
+  key. This is the original MVP interface, kept for local development and the
+  existing tests. Set ``BROKER_REQUIRE_GATEWAY=true`` to switch it off.
+* ``/internal/*`` endpoints accept calls only from the AgentCap gateway (shared
+  secret in ``X-AgentCap-Internal-Auth``). The gateway has already authenticated
+  the agent and verified its workload identity, and passes both along; every
+  lease issued here is bound to that workload.
+
+Administrators use ``/tasks``, ``/approvals``, and ``/audit/*`` with ``X-Admin-Key``.
+"""
 
 from __future__ import annotations
 
@@ -6,16 +19,31 @@ import base64
 import hmac
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response, status
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from broker.approvals import (
+    ApprovalError,
+    create_approval,
+    decide_approval,
+    get_approval,
+    list_approvals,
+    list_decisions,
+    record_decision,
+)
+from broker.audit_chain import export_jsonl, verify_table
+from broker.dashboard import DASHBOARD_HTML, dashboard_snapshot
 from broker.database import (
     DEFAULT_DB,
+    TOKEN_FORMAT_OPAQUE,
+    TOKEN_FORMAT_SIGNED,
     TaskUnavailableError,
-    issue_lease_for_task,
+    connect,
     record_audit_event,
 )
 from broker.execution_service import (
@@ -29,6 +57,7 @@ from broker.s3_executor import (
     S3ObjectTooLargeError,
     S3ServiceError,
 )
+from broker.lease_store import LeaseStore, LeaseStoreConfigError, lease_store_from_env
 from broker.sts import scoped_s3_client_for_lease, validate_role_arn
 from broker.tasks import DEFAULT_TASK_TTL_SECONDS, create_task, get_task
 from policy.checks import (
@@ -36,18 +65,48 @@ from policy.checks import (
     validate_action_and_resource,
     validate_task_match,
 )
+from policy.engine import (
+    DECISION_ALLOW,
+    DECISION_APPROVAL_REQUIRED,
+    DECISION_DENY,
+    DECISIONS,
+    PolicyConfig,
+    evaluate,
+)
+from shared import metrics
+from shared.keyring import AgentKeyRing, KeyRingConfigError
+from shared.lease_tokens import (
+    MAX_TOKEN_LENGTH,
+    LeaseKeyConfigError,
+    LeaseSigner,
+    LeaseTokenError,
+    is_signed_token,
+    load_signer_from_env,
+    load_verifier_from_env,
+)
 
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="AgentCap Authorization Broker")
+metrics.install_metrics(app, "broker")
 
 LEASE_TTL_SECONDS = 60
+SERVICE = "broker"
+
+INTERNAL_AUTH_HEADER = "X-AgentCap-Internal-Auth"
+AGENT_ID_HEADER = "X-AgentCap-Agent-Id"
+WORKLOAD_ID_HEADER = "X-AgentCap-Workload-Id"
+
+_RESTRICTIVENESS = {DECISION_ALLOW: 0, DECISION_APPROVAL_REQUIRED: 1, DECISION_DENY: 2}
 
 
 class TaskCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: str = Field(..., description="Action to approve, e.g. s3:GetObject")
     resource: str = Field(..., description="S3 resource URI")
+    agent_id: str | None = Field(
+        None, min_length=1, max_length=128, description="Agent the task is for (default AGENT_ID)"
+    )
 
 
 class TaskResponse(BaseModel):
@@ -79,8 +138,8 @@ class LeaseExecuteRequest(BaseModel):
     lease_token: str = Field(
         ...,
         min_length=1,
-        max_length=256,
-        description="Single-use lease token",
+        max_length=MAX_TOKEN_LENGTH,
+        description="Single-use lease token (signed acl1.* or legacy opaque)",
     )
 
 
@@ -90,6 +149,32 @@ class LeaseExecuteResponse(BaseModel):
     content_length: int
     content_type: str | None = None
     etag: str | None = None
+
+
+class PolicyVerdict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: str
+    reasons: list[str] = Field(default_factory=list, max_length=32)
+    engine: str = Field("gateway", max_length=32)
+
+
+class ActionRequest(BaseModel):
+    """A structured action request forwarded by the gateway with its PDP verdict."""
+
+    model_config = ConfigDict(extra="forbid")
+    action: str = Field(..., min_length=1, max_length=128)
+    resource: str = Field(..., min_length=1, max_length=1024)
+    verdict: PolicyVerdict
+
+
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decided_by: str = Field("admin", min_length=1, max_length=128)
+
+
+class Caller(BaseModel):
+    agent_id: str
+    workload_id: str | None = None
 
 
 def get_db_path() -> Path:
@@ -196,26 +281,128 @@ def authenticate_admin(
         )
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def get_key_ring() -> AgentKeyRing | None:
+    try:
+        return AgentKeyRing.from_env()
+    except KeyRingConfigError as err:
+        logger.error("Agent key ring configuration error: %s", err)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error: agent key ring is invalid",
+        ) from None
+
+
 def authenticate_agent(
     x_agent_key: str | None = Header(None, alias="X-Agent-Key"),
 ) -> str:
-    expected_key = os.getenv("AGENT_API_KEY")
-    if not expected_key:
+    """Direct (gateway-less) agent authentication for the legacy endpoints."""
+    if _env_flag("BROKER_REQUIRE_GATEWAY"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Direct agent access is disabled; use the AgentCap gateway",
+        )
+    ring = get_key_ring()
+    if ring is None:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Server configuration error: AGENT_API_KEY is not configured",
         )
-    if not x_agent_key or not hmac.compare_digest(x_agent_key, expected_key):
+    key = ring.authenticate(x_agent_key)
+    if key is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing agent API key",
         )
-    return get_configured_agent_id()
+    if key.workloads:
+        # A workload-restricted key can only be used through the gateway, which
+        # is the component that verifies workload identity.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This agent key is restricted to verified workloads; use the gateway",
+        )
+    return key.agent_id
+
+
+def authenticate_gateway(
+    x_internal: str | None = Header(None, alias=INTERNAL_AUTH_HEADER),
+    x_agent_id: str | None = Header(None, alias=AGENT_ID_HEADER),
+    x_workload_id: str | None = Header(None, alias=WORKLOAD_ID_HEADER),
+) -> Caller:
+    """Accept only calls carrying the gateway's shared secret."""
+    expected = os.getenv("GATEWAY_SHARED_SECRET")
+    if not expected:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error: GATEWAY_SHARED_SECRET is not configured",
+        )
+    if not x_internal or not hmac.compare_digest(x_internal, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing gateway credentials",
+        )
+    if not x_agent_id or len(x_agent_id) > 128:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing agent identity")
+    if x_workload_id is not None and (not x_workload_id or len(x_workload_id) > 256):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid workload identity")
+    return Caller(agent_id=x_agent_id, workload_id=x_workload_id)
+
+
+def get_lease_store() -> LeaseStore:
+    try:
+        return lease_store_from_env()
+    except LeaseStoreConfigError as err:
+        logger.error("Lease store configuration error: %s", err)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error: lease store is misconfigured",
+        ) from None
+
+
+def get_token_format() -> str:
+    fmt = (os.getenv("LEASE_TOKEN_FORMAT") or TOKEN_FORMAT_SIGNED).strip().lower()
+    if fmt not in (TOKEN_FORMAT_SIGNED, TOKEN_FORMAT_OPAQUE):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error: LEASE_TOKEN_FORMAT must be 'signed' or 'opaque'",
+        )
+    return fmt
+
+
+def get_signer() -> LeaseSigner:
+    try:
+        return load_signer_from_env()
+    except LeaseKeyConfigError as err:
+        logger.error("Lease signing key error: %s", err)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error: lease signing key unavailable",
+        ) from None
 
 
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready(db_path: Path = Depends(get_db_path)) -> dict[str, str]:
+    """Readiness: the database opens and, in signed mode, the signing key loads."""
+    try:
+        with connect(db_path) as conn:
+            conn.execute("SELECT 1")
+    except Exception:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Database unavailable")
+    if get_token_format() == TOKEN_FORMAT_SIGNED:
+        get_signer()
+    get_lease_store()
+    return {"status": "ready"}
 
 
 @app.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
@@ -238,7 +425,10 @@ def register_task(
             detail=str(err),
         )
 
-    agent_id = get_configured_agent_id()
+    agent_id = payload.agent_id or get_configured_agent_id()
+    ring = get_key_ring()
+    if payload.agent_id and ring is not None and payload.agent_id not in ring.agent_ids:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown agent_id")
     ttl_seconds = get_task_ttl_seconds()
     task = create_task(
         agent_id,
@@ -263,6 +453,7 @@ def _audit_lease_denied(
     db_path: Path,
 ) -> None:
     """Record only a short denial code; do not log arbitrary request scope."""
+    metrics.LEASE_REJECTIONS.labels(SERVICE, reason).inc()
     try:
         record_audit_event(
             event_type="lease_denied",
@@ -280,12 +471,53 @@ def _audit_lease_denied(
         ) from None
 
 
-@app.post("/leases", response_model=LeaseResponse, status_code=status.HTTP_201_CREATED)
-def issue_lease_endpoint(
+def _mint_lease(
+    *,
+    task_id: str,
+    agent_id: str,
+    workload_id: str | None,
+    action: str,
+    resource: str,
+    db_path: Path,
+    store: LeaseStore,
+    token_format: str,
+) -> tuple[str, dict]:
+    """Claim the task, store the lease, and return the bearer token to hand out."""
+    signer = get_signer() if token_format == TOKEN_FORMAT_SIGNED else None
+    record = store.issue(
+        task_id,
+        agent_id,
+        action,
+        resource,
+        ttl_seconds=LEASE_TTL_SECONDS,
+        workload_id=workload_id,
+        token_format=token_format,
+        db_path=db_path,
+    )
+    metrics.LEASES_ISSUED.labels(SERVICE).inc()
+    if signer is None:
+        return record["token"], record
+    token = signer.sign(
+        lease_id=record["lease_id"],
+        task_id=task_id,
+        agent_id=agent_id,
+        workload_id=workload_id,
+        action=action,
+        resource=resource,
+        nonce=record["token"],
+        expires_at=record["expires_at"],
+    )
+    return token, record
+
+
+def _issue_lease(
     payload: LeaseCreateRequest,
     response: Response,
-    agent_id: str = Depends(authenticate_agent),
-    db_path: Path = Depends(get_db_path),
+    agent_id: str,
+    workload_id: str | None,
+    db_path: Path,
+    store: LeaseStore,
+    token_format: str,
 ) -> LeaseResponse:
     task = get_task(payload.task_id, db_path=db_path)
     if not task:
@@ -317,13 +549,15 @@ def issue_lease_endpoint(
         )
 
     try:
-        token = issue_lease_for_task(
-            payload.task_id,
-            agent_id,
-            payload.action,
-            payload.resource,
-            ttl_seconds=LEASE_TTL_SECONDS,
+        token, _ = _mint_lease(
+            task_id=payload.task_id,
+            agent_id=agent_id,
+            workload_id=workload_id,
+            action=payload.action,
+            resource=payload.resource,
             db_path=db_path,
+            store=store,
+            token_format=token_format,
         )
     except TaskUnavailableError as err:
         _audit_lease_denied(payload, agent_id, err.reason, db_path)
@@ -342,6 +576,185 @@ def issue_lease_endpoint(
     )
 
 
+@app.post("/leases", response_model=LeaseResponse, status_code=status.HTTP_201_CREATED)
+def issue_lease_endpoint(
+    payload: LeaseCreateRequest,
+    response: Response,
+    agent_id: str = Depends(authenticate_agent),
+    db_path: Path = Depends(get_db_path),
+    store: LeaseStore = Depends(get_lease_store),
+    token_format: str = Depends(get_token_format),
+) -> LeaseResponse:
+    return _issue_lease(payload, response, agent_id, None, db_path, store, token_format)
+
+
+@app.post("/internal/leases", response_model=LeaseResponse, status_code=status.HTTP_201_CREATED)
+def internal_issue_lease_endpoint(
+    payload: LeaseCreateRequest,
+    response: Response,
+    caller: Caller = Depends(authenticate_gateway),
+    db_path: Path = Depends(get_db_path),
+    store: LeaseStore = Depends(get_lease_store),
+    token_format: str = Depends(get_token_format),
+) -> LeaseResponse:
+    """Gateway-forwarded lease request; the lease is bound to the caller's workload."""
+    return _issue_lease(
+        payload, response, caller.agent_id, caller.workload_id, db_path, store, token_format
+    )
+
+
+def _reject_execution(agent_id: str, reason: str, db_path: Path) -> HTTPException:
+    """Audit a token rejected before consumption and build the uniform 403."""
+    metrics.LEASE_REJECTIONS.labels(SERVICE, reason).inc()
+    try:
+        record_audit_event(
+            event_type="lease_execution_rejected",
+            outcome=reason,
+            db_path=db_path,
+            agent_id=agent_id,
+            detail=reason,
+        )
+    except Exception as audit_exc:
+        logger.error("Execution rejection audit write failed: %s", type(audit_exc).__name__)
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Execution audit logging failed",
+        )
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Invalid, expired, or already consumed lease token",
+    )
+
+
+def _execute(
+    lease_token: str,
+    response: Response,
+    *,
+    agent_id: str,
+    workload_id: str | None,
+    db_path: Path,
+    s3_client: Any,
+    max_object_bytes: int,
+    role_arn: str | None,
+    sts_client: Any,
+    s3_client_builder: Any,
+    store: LeaseStore,
+) -> LeaseExecuteResponse:
+    """Verify (signed tokens), consume exactly once, and execute with scoped credentials."""
+    allowed_bucket, allowed_prefix = get_policy_config()
+
+    consume_kwargs: dict[str, Any] = {}
+    token = lease_token
+    if is_signed_token(lease_token):
+        verifier = load_verifier_from_env(signer=get_signer())
+        try:
+            claims = verifier.verify(lease_token)
+        except LeaseTokenError as err:
+            reason = "expired_lease" if "expired" in str(err) else "signature_invalid"
+            raise _reject_execution(agent_id, reason, db_path) from None
+        if claims.agent_id != agent_id:
+            raise _reject_execution(agent_id, "agent_mismatch", db_path)
+        if claims.workload_id != workload_id:
+            # Covers a lease replayed from another pod, and a workload-bound
+            # lease presented on the direct (unverified-workload) endpoint.
+            raise _reject_execution(agent_id, "workload_mismatch", db_path)
+        token = claims.nonce
+        consume_kwargs.update(lease_id=claims.lease_id, token_format=TOKEN_FORMAT_SIGNED)
+        if claims.workload_id is not None:
+            consume_kwargs["workload_id"] = claims.workload_id
+    else:
+        if _env_flag("LEASE_REQUIRE_SIGNED"):
+            raise _reject_execution(agent_id, "signature_invalid", db_path)
+        consume_kwargs["token_format"] = TOKEN_FORMAT_OPAQUE
+        if workload_id is not None:
+            consume_kwargs["workload_id"] = workload_id
+
+    if store.name != "sqlite":
+        consume_kwargs["lease_store"] = store
+
+    s3_client_factory = None
+    if role_arn and s3_client is None:
+        # This callback receives only the trusted lease row returned by consume_lease().
+        s3_client_factory = lambda lease: scoped_s3_client_for_lease(  # noqa: E731
+            lease,
+            role_arn,
+            sts_client=sts_client,
+            s3_client_builder=s3_client_builder,
+        )
+
+    try:
+        result = execute_lease_token(
+            token,
+            allowed_bucket,
+            allowed_prefix,
+            db_path=db_path,
+            s3_client=s3_client,
+            max_object_bytes=max_object_bytes,
+            agent_id=agent_id,
+            s3_client_factory=s3_client_factory,
+            **consume_kwargs,
+        )
+    except InvalidLeaseTokenError:
+        metrics.LEASE_REJECTIONS.labels(SERVICE, "invalid_token").inc()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid, expired, or already consumed lease token",
+        )
+    except PolicyViolationError:
+        metrics.EXECUTIONS.labels(SERVICE, "policy_violation").inc()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: policy violation",
+        )
+    except S3ObjectTooLargeError:
+        metrics.EXECUTIONS.labels(SERVICE, "too_large").inc()
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="Object size exceeds maximum allowed limit",
+        )
+    except S3ServiceError:
+        metrics.EXECUTIONS.labels(SERVICE, "aws_error").inc()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="S3 service execution failed",
+        )
+    except ExecutionAuditError:
+        metrics.EXECUTIONS.labels(SERVICE, "audit_failed").inc()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Execution audit logging failed",
+        )
+    except (S3ExecutorError, ValueError):
+        metrics.EXECUTIONS.labels(SERVICE, "error").inc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error",
+        )
+    except Exception as exc:
+        # Never log exception messages, tokens, object data, or AWS credentials.
+        logger.error(
+            "Unexpected error during lease execution: %s",
+            type(exc).__name__,
+        )
+        metrics.EXECUTIONS.labels(SERVICE, "error").inc()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal server error",
+        )
+
+    metrics.LEASES_CONSUMED.labels(SERVICE).inc()
+    metrics.EXECUTIONS.labels(SERVICE, "success").inc()
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+
+    return LeaseExecuteResponse(
+        content_base64=base64.b64encode(result.content_bytes).decode("ascii"),
+        content_length=result.content_length,
+        content_type=result.content_type,
+        etag=result.etag,
+    )
+
+
 @app.post(
     "/leases/execute",
     response_model=LeaseExecuteResponse,
@@ -357,78 +770,314 @@ def execute_lease_endpoint(
     role_arn: str | None = Depends(get_role_arn),
     sts_client: Any = Depends(get_sts_client),
     s3_client_builder: Any = Depends(get_s3_client_builder),
+    store: LeaseStore = Depends(get_lease_store),
 ) -> LeaseExecuteResponse:
     """Execute a lease through the fail-closed service; STS scope is lease-derived."""
-    allowed_bucket, allowed_prefix = get_policy_config()
+    return _execute(
+        payload.lease_token, response, agent_id=agent_id, workload_id=None, db_path=db_path,
+        s3_client=s3_client, max_object_bytes=max_object_bytes, role_arn=role_arn,
+        sts_client=sts_client, s3_client_builder=s3_client_builder, store=store,
+    )
 
-    s3_client_factory = None
-    if role_arn and s3_client is None:
-        # This callback receives only the trusted lease row returned by consume_lease().
-        s3_client_factory = lambda lease: scoped_s3_client_for_lease(
-            lease,
-            role_arn,
-            sts_client=sts_client,
-            s3_client_builder=s3_client_builder,
-        )
+
+@app.post(
+    "/internal/leases/execute",
+    response_model=LeaseExecuteResponse,
+    status_code=status.HTTP_200_OK,
+)
+def internal_execute_lease_endpoint(
+    payload: LeaseExecuteRequest,
+    response: Response,
+    caller: Caller = Depends(authenticate_gateway),
+    db_path: Path = Depends(get_db_path),
+    s3_client: Any = Depends(get_s3_client),
+    max_object_bytes: int = Depends(get_max_object_bytes),
+    role_arn: str | None = Depends(get_role_arn),
+    sts_client: Any = Depends(get_sts_client),
+    s3_client_builder: Any = Depends(get_s3_client_builder),
+    store: LeaseStore = Depends(get_lease_store),
+) -> LeaseExecuteResponse:
+    return _execute(
+        payload.lease_token, response, agent_id=caller.agent_id, workload_id=caller.workload_id,
+        db_path=db_path, s3_client=s3_client, max_object_bytes=max_object_bytes, role_arn=role_arn,
+        sts_client=sts_client, s3_client_builder=s3_client_builder, store=store,
+    )
+
+
+# --- Action requests (gateway → broker) ---------------------------------------
+
+
+def _combine(gateway_decision: str, broker_decision: str) -> str:
+    """The broker never loosens the gateway's verdict; the stricter one wins."""
+    if gateway_decision not in DECISIONS:
+        return DECISION_DENY
+    return max((gateway_decision, broker_decision), key=_RESTRICTIVENESS.__getitem__)
+
+
+def _is_executable(action: str, resource: str) -> bool:
+    allowed_bucket, allowed_prefix = get_policy_config()
+    try:
+        validate_action_and_resource(action, resource, allowed_bucket, allowed_prefix)
+    except PolicyViolationError:
+        return False
+    return True
+
+
+@app.post("/internal/actions")
+def internal_action_request(
+    payload: ActionRequest,
+    response: Response,
+    caller: Caller = Depends(authenticate_gateway),
+    db_path: Path = Depends(get_db_path),
+    store: LeaseStore = Depends(get_lease_store),
+    token_format: str = Depends(get_token_format),
+) -> JSONResponse:
+    """Turn a structured action request into a lease, a pending approval, or a denial."""
+    get_policy_config()  # fail with a configuration error before doing anything
+    broker_view = evaluate(payload.action, payload.resource, PolicyConfig.from_env())
+    final = _combine(payload.verdict.decision, broker_view.decision)
+    reasons = sorted(set(payload.verdict.reasons) | set(broker_view.reasons)) if final != DECISION_ALLOW else ["read_in_scope"]
+    engine = f"{payload.verdict.engine}+broker"
+    metrics.POLICY_DECISIONS.labels(SERVICE, final, payload.verdict.engine).inc()
 
     try:
-        result = execute_lease_token(
-            payload.lease_token,
-            allowed_bucket,
-            allowed_prefix,
+        if final == DECISION_DENY:
+            record_decision(
+                agent_id=caller.agent_id, workload_id=caller.workload_id, action=payload.action,
+                resource=payload.resource, decision=final, reasons=reasons, engine=engine,
+                db_path=db_path,
+            )
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"decision": DECISION_DENY, "reasons": reasons, "detail": "Access denied by policy"},
+            )
+
+        if final == DECISION_APPROVAL_REQUIRED:
+            approval = create_approval(
+                agent_id=caller.agent_id, workload_id=caller.workload_id, action=payload.action,
+                resource=payload.resource, reasons=reasons, engine=engine, db_path=db_path,
+                ttl_seconds=_approval_ttl_seconds(),
+            )
+            metrics.APPROVALS.labels(SERVICE, "requested").inc()
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content={
+                    "decision": DECISION_APPROVAL_REQUIRED,
+                    "reasons": reasons,
+                    "approval_id": approval["approval_id"],
+                    "expires_in": int(approval["expires_at"] - approval["created_at"]),
+                },
+            )
+
+        # allow: the broker's own baseline must agree before anything is minted.
+        if not _is_executable(payload.action, payload.resource):
+            record_decision(
+                agent_id=caller.agent_id, workload_id=caller.workload_id, action=payload.action,
+                resource=payload.resource, decision=DECISION_DENY, reasons=["broker_baseline_denied"],
+                engine=engine, db_path=db_path,
+            )
+            return JSONResponse(
+                status_code=status.HTTP_403_FORBIDDEN,
+                content={"decision": DECISION_DENY, "reasons": ["broker_baseline_denied"],
+                         "detail": "Access denied by policy"},
+            )
+        record_decision(
+            agent_id=caller.agent_id, workload_id=caller.workload_id, action=payload.action,
+            resource=payload.resource, decision=DECISION_ALLOW, reasons=reasons, engine=engine,
             db_path=db_path,
-            s3_client=s3_client,
-            max_object_bytes=max_object_bytes,
-            agent_id=agent_id,
-            s3_client_factory=s3_client_factory,
         )
-    except InvalidLeaseTokenError:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Invalid, expired, or already consumed lease token",
+        # Policy-approved request: an approved task with the lease's lifetime,
+        # claimed immediately by the lease below.
+        task = create_task(
+            caller.agent_id, payload.action, payload.resource,
+            db_path=db_path, ttl_seconds=LEASE_TTL_SECONDS,
         )
-    except PolicyViolationError:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied: policy violation",
+        token, record = _mint_lease(
+            task_id=task["task_id"], agent_id=caller.agent_id, workload_id=caller.workload_id,
+            action=payload.action, resource=payload.resource, db_path=db_path, store=store,
+            token_format=token_format,
         )
-    except S3ObjectTooLargeError:
-        raise HTTPException(
-            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-            detail="Object size exceeds maximum allowed limit",
-        )
-    except S3ServiceError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="S3 service execution failed",
-        )
-    except ExecutionAuditError:
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Action request failed closed: %s", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Execution audit logging failed",
-        )
-    except (S3ExecutorError, ValueError):
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error",
-        )
-    except Exception as exc:
-        # Never log exception messages, tokens, object data, or AWS credentials.
-        logger.error(
-            "Unexpected error during lease execution: %s",
-            type(exc).__name__,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Internal server error",
-        )
+            detail="Authorization could not be completed",
+        ) from None
 
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Content-Type-Options"] = "nosniff"
-
-    return LeaseExecuteResponse(
-        content_base64=base64.b64encode(result.content_bytes).decode("ascii"),
-        content_length=result.content_length,
-        content_type=result.content_type,
-        etag=result.etag,
+    return JSONResponse(
+        status_code=status.HTTP_201_CREATED,
+        headers={"Cache-Control": "no-store"},
+        content={
+            "decision": DECISION_ALLOW,
+            "reasons": reasons,
+            "lease_token": token,
+            "token_type": "Bearer",
+            "expires_in": LEASE_TTL_SECONDS,
+            "lease_id": record["lease_id"],
+            "task_id": task["task_id"],
+        },
     )
+
+
+def _approval_ttl_seconds() -> int:
+    raw = os.getenv("APPROVAL_TTL_SECONDS", "3600")
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error: APPROVAL_TTL_SECONDS must be a positive integer",
+        )
+    return value
+
+
+def _public_approval(a: dict, include_agent: bool = True) -> dict:
+    out = {
+        "approval_id": a["approval_id"],
+        "status": a["status"],
+        "action": a["action"],
+        "resource": a["resource"],
+        "reasons": a["reasons"],
+        "task_id": a.get("task_id"),
+        "expires_at": a["expires_at"],
+    }
+    if include_agent:
+        out.update(agent_id=a["agent_id"], workload_id=a.get("workload_id"),
+                   decided_by=a.get("decided_by"), created_at=a["created_at"])
+    return out
+
+
+@app.get("/internal/approvals/{approval_id}")
+def internal_approval_status(
+    approval_id: str,
+    caller: Caller = Depends(authenticate_gateway),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    """An agent may poll only its own approvals."""
+    approval = get_approval(approval_id, db_path=db_path)
+    if approval is None or approval["agent_id"] != caller.agent_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval not found")
+    return _public_approval(approval, include_agent=False)
+
+
+# --- Admin: approvals and audit ----------------------------------------------
+
+
+@app.get("/approvals")
+def admin_list_approvals(
+    status_filter: str | None = Query(None, alias="status", max_length=16),
+    _: None = Depends(authenticate_admin),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    return {"approvals": [_public_approval(a) for a in list_approvals(status_filter, db_path=db_path)]}
+
+
+def _decide(approval_id: str, approve: bool, body: ApprovalDecisionRequest | None, db_path: Path) -> dict:
+    try:
+        result = decide_approval(
+            approval_id,
+            approve=approve,
+            decided_by=(body.decided_by if body else "admin"),
+            is_executable=_is_executable,
+            task_ttl_seconds=get_task_ttl_seconds(),
+            db_path=db_path,
+        )
+    except ApprovalError as err:
+        code = {"not_found": 404, "not_pending": 409, "expired": 410}.get(err.reason, 400)
+        raise HTTPException(status_code=code, detail=str(err))
+    metrics.APPROVALS.labels(SERVICE, "approved" if approve else "denied").inc()
+    out = _public_approval(result)
+    out["executable"] = result["executable"]
+    return out
+
+
+@app.post("/approvals/{approval_id}/approve")
+def admin_approve(
+    approval_id: str,
+    body: ApprovalDecisionRequest | None = None,
+    _: None = Depends(authenticate_admin),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    return _decide(approval_id, True, body, db_path)
+
+
+@app.post("/approvals/{approval_id}/deny")
+def admin_deny(
+    approval_id: str,
+    body: ApprovalDecisionRequest | None = None,
+    _: None = Depends(authenticate_admin),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    return _decide(approval_id, False, body, db_path)
+
+
+@app.get("/audit/verify")
+def admin_verify_audit(
+    _: None = Depends(authenticate_admin),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    with connect(db_path) as conn:
+        audit = verify_table(conn, "audit_events")
+        decisions = verify_table(conn, "decision_log")
+    return {"ok": audit.ok and decisions.ok, "audit_events": dict(audit), "decision_log": dict(decisions)}
+
+
+@app.get("/audit/decisions")
+def admin_list_decisions(
+    limit: int = Query(100, ge=1, le=1000),
+    _: None = Depends(authenticate_admin),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    return {"decisions": list_decisions(db_path=db_path, limit=limit)}
+
+
+@app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
+def dashboard_page() -> HTMLResponse:
+    """Static live dashboard; it holds no data and asks for the admin key itself."""
+    return HTMLResponse(
+        DASHBOARD_HTML,
+        headers={
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+            "Content-Security-Policy": (
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            ),
+        },
+    )
+
+
+@app.get("/admin/dashboard-data")
+def admin_dashboard_data(
+    limit: int = Query(50, ge=1, le=500),
+    _: None = Depends(authenticate_admin),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    return dashboard_snapshot(db_path, limit=limit)
+
+
+@app.post("/audit/export")
+def admin_export_audit(
+    _: None = Depends(authenticate_admin),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    """Write hash-chained JSONL copies of both logs to AUDIT_EXPORT_DIR."""
+    raw_dir = os.getenv("AUDIT_EXPORT_DIR", "").strip()
+    if not raw_dir:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Server configuration error: AUDIT_EXPORT_DIR is not configured",
+        )
+    export_dir = Path(raw_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    stamp = f"{int(time.time())}-{os.getpid()}"
+    results = {}
+    with connect(db_path) as conn:
+        for table in ("audit_events", "decision_log"):
+            results[table] = export_jsonl(conn, export_dir / f"{table}-{stamp}.jsonl", table)
+    return results
