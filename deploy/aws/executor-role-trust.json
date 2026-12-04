@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "OnlyTheBrokerMayAssume",
+      "Effect": "Allow",
+      "Principal": { "AWS": "BROKER_PRINCIPAL_ARN" },
+      "Action": ["sts:AssumeRole", "sts:TagSession"]
+    }
+  ]
+}
