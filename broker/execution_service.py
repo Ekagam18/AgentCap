@@ -85,6 +85,10 @@ def execute_lease_token(
     lease_token: str | None = None,
     agent_id: str | None = None,
     s3_client_factory: Callable[[dict], Any] | None = None,
+    workload_id: str | None = None,
+    lease_id: str | None = None,
+    token_format: str | None = None,
+    lease_store: Any = None,
 ) -> S3ExecutionResult:
     """Consume and execute one lease, optionally bound to an agent and scoped STS client.
 
@@ -106,11 +110,27 @@ def execute_lease_token(
     ):
         raise ValueError("max_object_bytes must be a non-negative integer")
 
+    # Optional bindings: only passed through when set, so the original call
+    # signature of consume_lease keeps working for existing callers.
+    binding = {
+        k: v
+        for k, v in (("workload_id", workload_id), ("lease_id", lease_id), ("token_format", token_format))
+        if v is not None
+    }
+
     # Do not strip or normalize tokens: a padded token must not consume a valid lease.
-    if not isinstance(token, str):
-        consumed_lease = consume_lease("", db_path=db_path, agent_id=agent_id)
+    safe_token = token if isinstance(token, str) else ""
+    if lease_store is not None:
+        consumed_lease = lease_store.consume(
+            safe_token,
+            db_path=db_path,
+            agent_id=agent_id,
+            workload_id=workload_id,
+            lease_id=lease_id,
+            token_format=token_format,
+        )
     else:
-        consumed_lease = consume_lease(token, db_path=db_path, agent_id=agent_id)
+        consumed_lease = consume_lease(safe_token, db_path=db_path, agent_id=agent_id, **binding)
 
     if consumed_lease is None:
         try:
