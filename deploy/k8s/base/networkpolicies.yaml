@@ -1,0 +1,132 @@
+# Agents may talk to the gateway and DNS, nothing else (no AWS, no IMDS, no broker).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-default-deny
+  namespace: agentcap-agents
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-allow-gateway-and-dns
+  namespace: agentcap-agents
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentcap-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentcap-gateway
+      ports:
+        - protocol: TCP
+          port: 8443
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+# Control plane: default deny, then open exactly the paths the design needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: system-default-deny-ingress
+  namespace: agentcap-system
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-ingress-from-agents
+  namespace: agentcap-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentcap-gateway
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentcap-agents
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentcap-prometheus
+      ports:
+        - protocol: TCP
+          port: 8443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-ingress-from-gateway-only
+  namespace: agentcap-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentcap-broker
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentcap-gateway
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentcap-prometheus
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentcap-admin
+      ports:
+        - protocol: TCP
+          port: 8000
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-ingress-from-broker-only
+  namespace: agentcap-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentcap-redis
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentcap-broker
+      ports:
+        - protocol: TCP
+          port: 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: prometheus-ingress
+  namespace: agentcap-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentcap-prometheus
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 9090
