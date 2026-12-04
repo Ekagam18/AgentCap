@@ -1,0 +1,38 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+  - fake-aws.yaml
+  - seed-job.yaml
+images:
+  - name: agentcap/broker
+    newTag: dev
+  - name: agentcap/gateway
+    newTag: dev
+  - name: agentcap/agent
+    newTag: dev
+  - name: agentcap/enforcer
+    newTag: dev
+patches:
+  # Images are side-loaded with `kind load docker-image`; never pull them.
+  - target:
+      kind: Deployment
+      name: agentcap-(broker|gateway)
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+  - target:
+      kind: Deployment
+      name: agent-runner
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+  - target:
+      kind: DaemonSet
+      name: agentcap-enforcer
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
