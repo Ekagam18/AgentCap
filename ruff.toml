@@ -1,0 +1,17 @@
+line-length = 120
+target-version = "py311"
+extend-exclude = [".venv", "deploy/.secrets"]
+
+[lint]
+select = ["E", "F", "W", "B", "UP"]
+ignore = [
+  "E501",   # long lines in pre-existing tests and docstrings
+  "B008",   # FastAPI Depends()/Header() defaults are idiomatic
+  "UP035",  # keep typing imports consistent with existing code
+  "UP017",  # timezone.utc is the existing project style
+  "B904",   # HTTPException re-raises follow the existing broker style
+  "B905",   # zip() over equal-length column tuples
+]
+
+[lint.per-file-ignores]
+"tests/**" = ["B", "E741", "F401", "F841", "UP031"]
