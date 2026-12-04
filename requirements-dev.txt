@@ -1,0 +1,6 @@
+# Extra test and tooling dependencies
+moto[s3,sts,server]>=5.0.0
+fakeredis>=2.20.0
+lupa>=2.0            # Lua scripting for fakeredis (atomic lease consume)
+ruff>=0.5.0
+PyYAML>=6.0
