@@ -1,4 +1,9 @@
-﻿"""HTTP client for executing administrator-approved AgentCap tasks."""
+"""HTTP client the agent uses to reach AgentCap (gateway or, in dev, the broker).
+
+The client never holds cloud credentials. It sends structured action requests,
+receives at most a one-action lease, spends it immediately, and never returns,
+prints, or stores the lease token.
+"""
 
 from __future__ import annotations
 
@@ -6,10 +11,13 @@ import base64
 import binascii
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import httpx
+
+MAX_LEASE_TOKEN_LENGTH = 4096
+_DECISIONS = {"allow", "deny", "approval_required"}
 
 
 class AgentClientError(Exception):
@@ -39,6 +47,7 @@ class ExecutionResult:
     content_length: int
     content_type: str | None = None
     etag: str | None = None
+    lease_ttl: int | None = None  # seconds the one-use lease was valid for (it is already spent)
 
     def save(self, destination: str | Path) -> Path:
         """Save without overwriting an existing file."""
@@ -46,6 +55,23 @@ class ExecutionResult:
         with path.open("xb") as output:
             output.write(self.content_bytes)
         return path
+
+
+@dataclass(frozen=True, slots=True)
+class ActionOutcome:
+    """What happened to one structured action request."""
+
+    action: str
+    resource: str
+    decision: str  # allow | deny | approval_required | error
+    reasons: tuple[str, ...] = ()
+    approval_id: str | None = None
+    result: ExecutionResult | None = None
+    error: str | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        return self.decision == "allow" and self.result is not None
 
 
 class AgentCapClient:
@@ -59,7 +85,16 @@ class AgentCapClient:
         timeout: float = 10.0,
         max_object_bytes: int = 1_048_576,
         transport: httpx.BaseTransport | None = None,
+        api_prefix: str = "",
+        workload_token: str | None = None,
+        workload_token_file: str | Path | None = None,
+        verify: str | bool = True,
     ) -> None:
+        """``api_prefix`` is ``""`` for the broker's legacy API and ``"v1/"`` for the
+        gateway. ``workload_token_file`` is re-read on every request because
+        Kubernetes rotates projected ServiceAccount tokens. ``verify`` may be a CA
+        bundle path for an in-cluster gateway certificate.
+        """
         if not isinstance(base_url, str) or not base_url.strip():
             raise ValueError("base_url must be a non-empty URL.")
 
@@ -101,10 +136,17 @@ class AgentCapClient:
         ):
             raise ValueError("max_object_bytes must be a positive integer.")
 
+        if api_prefix not in ("", "v1/"):
+            raise ValueError("api_prefix must be '' (broker) or 'v1/' (gateway).")
+
+        self._prefix = api_prefix
+        self._workload_token = workload_token
+        self._workload_token_file = Path(workload_token_file) if workload_token_file else None
         self._max_object_bytes = max_object_bytes
         self._max_response_bytes = ((max_object_bytes + 2) // 3) * 4 + 65_536
 
         self._http = httpx.Client(
+            verify=verify,
             base_url=str(parsed_url).rstrip("/") + "/",
             headers={
                 "X-Agent-Key": api_key,
@@ -124,11 +166,32 @@ class AgentCapClient:
     def close(self) -> None:
         self._http.close()
 
-    def _post_json(self, path: str, payload: dict) -> dict:
-        """POST JSON while bounding the response and hiding response bodies on errors."""
+    def _extra_headers(self) -> dict[str, str]:
+        token = self._workload_token
+        if self._workload_token_file is not None:
+            try:
+                token = self._workload_token_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                raise AgentClientError("Workload identity token is not readable.") from None
+        return {"X-Workload-Token": token} if token else {}
+
+    def _post_json(
+        self,
+        path: str,
+        payload: dict | None,
+        *,
+        method: str = "POST",
+        readable_errors: frozenset[int] = frozenset(),
+    ) -> dict:
+        """Send JSON while bounding the response and hiding response bodies on errors.
+
+        Status codes in ``readable_errors`` return their (bounded) JSON body
+        instead of raising, so policy denials can be explained to the user.
+        """
+        kwargs = {"json": payload} if payload is not None else {}
         try:
-            with self._http.stream("POST", path, json=payload) as response:
-                if not response.is_success:
+            with self._http.stream(method, path, headers=self._extra_headers(), **kwargs) as response:
+                if not response.is_success and response.status_code not in readable_errors:
                     raise BrokerHTTPError(response.status_code)
 
                 declared_length = response.headers.get("content-length")
@@ -153,13 +216,13 @@ class AgentCapClient:
                             "Broker response exceeded the configured size limit."
                         )
 
-        except (BrokerHTTPError, InvalidBrokerResponseError):
+        except (BrokerHTTPError, InvalidBrokerResponseError, AgentClientError):
             raise
         except httpx.TimeoutException:
             raise BrokerConnectionError("The broker request timed out.") from None
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
             raise BrokerConnectionError(
-                "Could not communicate with the AgentCap broker."
+                "Could not communicate with the AgentCap broker." + _connection_hint(exc)
             ) from None
 
         try:
@@ -197,21 +260,24 @@ class AgentCapClient:
         self._validate_task_field("resource", resource)
 
         lease = self._post_json(
-            "leases",
+            f"{self._prefix}leases",
             {
                 "task_id": task_id,
                 "action": action,
                 "resource": resource,
             },
         )
+        return replace(self._execute_lease(self._validated_lease_token(lease)), lease_ttl=lease.get("expires_in"))
 
+    @staticmethod
+    def _validated_lease_token(lease: dict) -> str:
         lease_token = lease.get("lease_token")
         expires_in = lease.get("expires_in")
 
         if (
             not isinstance(lease_token, str)
             or not lease_token
-            or len(lease_token) > 256
+            or len(lease_token) > MAX_LEASE_TOKEN_LENGTH
             or isinstance(expires_in, bool)
             or not isinstance(expires_in, int)
             or expires_in <= 0
@@ -219,9 +285,48 @@ class AgentCapClient:
             raise InvalidBrokerResponseError(
                 "Broker returned an invalid lease response."
             )
+        return lease_token
 
+    def request_action(self, action: str, resource: str) -> ActionOutcome:
+        """Ask AgentCap (gateway) for one action and, if allowed, perform it at once.
+
+        The lease, when one is issued, is spent inside this call and discarded.
+        """
+        self._validate_task_field("action", action)
+        self._validate_task_field("resource", resource)
+        data = self._post_json(
+            f"{self._prefix}actions",
+            {"action": action, "resource": resource},
+            readable_errors=frozenset({403}),
+        )
+        decision = data.get("decision")
+        reasons = data.get("reasons", [])
+        if decision not in _DECISIONS or not isinstance(reasons, list):
+            raise InvalidBrokerResponseError("AgentCap returned an invalid decision.")
+        clean_reasons = tuple(str(r)[:64] for r in reasons[:16] if isinstance(r, str))
+        if decision == "deny":
+            return ActionOutcome(action, resource, "deny", clean_reasons)
+        if decision == "approval_required":
+            approval_id = data.get("approval_id")
+            if not isinstance(approval_id, str) or not approval_id or len(approval_id) > 128:
+                raise InvalidBrokerResponseError("AgentCap returned an invalid approval id.")
+            return ActionOutcome(action, resource, "approval_required", clean_reasons, approval_id)
+        result = replace(self._execute_lease(self._validated_lease_token(data)), lease_ttl=data.get("expires_in"))
+        return ActionOutcome(action, resource, "allow", clean_reasons, result=result)
+
+    def approval_status(self, approval_id: str) -> dict:
+        """Poll an approval this agent requested (status and, once approved, task_id)."""
+        self._validate_task_field("approval_id", approval_id)
+        if "/" in approval_id or len(approval_id) > 128:
+            raise ValueError("approval_id is invalid.")
+        data = self._post_json(f"{self._prefix}approvals/{approval_id}", None, method="GET")
+        if data.get("status") not in {"pending", "approved", "denied", "expired"}:
+            raise InvalidBrokerResponseError("AgentCap returned an invalid approval status.")
+        return data
+
+    def _execute_lease(self, lease_token: str) -> ExecutionResult:
         execution = self._post_json(
-            "leases/execute",
+            f"{self._prefix}leases/execute",
             {"lease_token": lease_token},
         )
 
@@ -269,3 +374,18 @@ class AgentCapClient:
             content_type=content_type,
             etag=etag,
         )
+
+
+def _connection_hint(exc: Exception) -> str:
+    """A short, secret-free hint about why the connection failed."""
+    text = str(exc)
+    if "CERTIFICATE_VERIFY_FAILED" in text or "certificate verify failed" in text:
+        return (
+            " TLS certificate verification failed: check AGENTCAP_CA_BUNDLE, and run "
+            "'python scripts/gen_secrets.py' then restart local_up.sh to refresh old dev certificates."
+        )
+    if isinstance(exc, httpx.ConnectError) and ("refused" in text.lower() or "Errno 111" in text):
+        return " Connection refused: is the gateway running (./scripts/local_up.sh)?"
+    if isinstance(exc, httpx.ProxyError) or "proxy" in text.lower():
+        return " A proxy intercepted the request: export NO_PROXY=127.0.0.1,localhost."
+    return f" ({type(exc).__name__})"
