@@ -1,0 +1,25 @@
+# Trust boundary: untrusted agents vs the AgentCap control plane.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentcap-agents
+  labels:
+    agentcap.io/zone: untrusted
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentcap-system
+  labels:
+    agentcap.io/zone: control-plane
+    pod-security.kubernetes.io/enforce: baseline
+---
+# The eBPF enforcer needs privileged + hostPID; isolate it in its own namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentcap-node
+  labels:
+    agentcap.io/zone: node-enforcement
+    pod-security.kubernetes.io/enforce: privileged
