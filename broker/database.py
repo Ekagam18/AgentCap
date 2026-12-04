@@ -7,17 +7,33 @@ import math
 import re
 import secrets
 import sqlite3
+import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from broker.audit_chain import (
+    AUDIT_FIELDS,
+    compute_chain_hash,
+    previous_chain_hash,
+)
 from policy.checks import ALLOWED_ACTION, parse_and_validate_s3_uri
+
+audit_logger = logging.getLogger("agentcap.audit")
 
 DEFAULT_DB = Path(__file__).with_name("agentcap.db")
 
 TASK_APPROVED = "approved"
 TASK_LEASED = "leased"
+
+TOKEN_FORMAT_OPAQUE = "opaque"
+TOKEN_FORMAT_SIGNED = "signed"
+
+APPROVAL_PENDING = "pending"
+APPROVAL_APPROVED = "approved"
+APPROVAL_DENIED = "denied"
+APPROVAL_EXPIRED = "expired"
 
 AWS_KEY_PATTERN = re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")
 AWS_SECRET_PATTERN = re.compile(
@@ -35,6 +51,10 @@ KNOWN_EVENT_TYPES = frozenset(
         "s3_execution_succeeded",
         "s3_execution_failed",
         "lease_execution_rejected",
+        "policy_decision",
+        "approval_requested",
+        "approval_granted",
+        "approval_denied",
     }
 )
 
@@ -82,6 +102,14 @@ KNOWN_OUTCOMES = frozenset(
         "agent_mismatch",
         "scope_mismatch",
         "expired",
+        # Policy decisions, approvals, and identity binding
+        "allow",
+        "approval_required",
+        "pending",
+        "approved",
+        "workload_mismatch",
+        "signature_invalid",
+        "not_executable",
     }
 )
 
@@ -366,6 +394,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         """
     )
     _ensure_column(conn, "leases", "agent_id", "TEXT")
+    _ensure_column(conn, "leases", "workload_id", "TEXT")
+    _ensure_column(conn, "leases", "token_format", "TEXT")
 
     conn.execute(
         """
@@ -387,6 +417,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     _migrate_audit_events_on_connection(conn)
     _ensure_column(conn, "audit_events", "agent_id", "TEXT")
     _ensure_column(conn, "audit_events", "detail", "TEXT")
+    _ensure_column(conn, "audit_events", "chain_hash", "TEXT")
 
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_audit_events_task_id ON audit_events (task_id)"
@@ -412,6 +443,66 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         END;
         """
     )
+    _init_authorization_schema(conn)
+
+
+def _init_authorization_schema(conn: sqlite3.Connection) -> None:
+    """Approval requests and the append-only, hash-chained policy decision log."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS approvals (
+            approval_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            workload_id TEXT,
+            action TEXT NOT NULL,
+            resource TEXT NOT NULL,
+            reasons TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'denied', 'expired')),
+            decided_at REAL,
+            decided_by TEXT,
+            task_id TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS decision_log (
+            decision_id TEXT PRIMARY KEY,
+            timestamp REAL NOT NULL,
+            timestamp_utc TEXT NOT NULL,
+            agent_id TEXT,
+            workload_id TEXT,
+            action TEXT,
+            resource TEXT,
+            decision TEXT NOT NULL,
+            reasons TEXT,
+            engine TEXT,
+            approval_id TEXT,
+            chain_hash TEXT
+        )
+        """
+    )
+    for table in ("decision_log",):
+        conn.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS prevent_{table}_update
+            BEFORE UPDATE ON {table}
+            BEGIN
+                SELECT RAISE(FAIL, '{table} is append-only');
+            END;
+            """
+        )
+        conn.execute(
+            f"""
+            CREATE TRIGGER IF NOT EXISTS prevent_{table}_delete
+            BEFORE DELETE ON {table}
+            BEGIN
+                SELECT RAISE(FAIL, '{table} is append-only');
+            END;
+            """
+        )
 
 
 def connect(db_path=DEFAULT_DB) -> sqlite3.Connection:
@@ -514,27 +605,48 @@ def _insert_prepared_audit_event(
     timestamp: float,
     timestamp_utc: str,
 ) -> None:
-    conn.execute(
-        """
-        INSERT INTO audit_events (
-            event_id, timestamp, timestamp_utc, event_type,
-            task_id, action, resource, outcome, lease_id, agent_id, detail
+    record = {
+        "event_id": event_id,
+        "timestamp": timestamp,
+        "timestamp_utc": timestamp_utc,
+        **clean,
+    }
+    # The caller holds the write lock (BEGIN IMMEDIATE), so reading the previous
+    # head and inserting the new row cannot interleave with another writer.
+    has_chain = any(
+        row[1] == "chain_hash" for row in conn.execute("PRAGMA table_info(audit_events)")
+    )
+    chain_hash = (
+        compute_chain_hash(previous_chain_hash(conn, "audit_events"), record, AUDIT_FIELDS)
+        if has_chain
+        else None
+    )
+    if has_chain:
+        conn.execute(
+            """
+            INSERT INTO audit_events (
+                event_id, timestamp, timestamp_utc, event_type,
+                task_id, action, resource, outcome, lease_id, agent_id, detail, chain_hash
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            tuple(record[f] for f in AUDIT_FIELDS) + (chain_hash,),
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            event_id,
-            timestamp,
-            timestamp_utc,
-            clean["event_type"],
-            clean["task_id"],
-            clean["action"],
-            clean["resource"],
-            clean["outcome"],
-            clean["lease_id"],
-            clean["agent_id"],
-            clean["detail"],
-        ),
+    else:
+        conn.execute(
+            """
+            INSERT INTO audit_events (
+                event_id, timestamp, timestamp_utc, event_type,
+                task_id, action, resource, outcome, lease_id, agent_id, detail
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            tuple(record[f] for f in AUDIT_FIELDS),
+        )
+    # Structured copy for off-box log shipping; carries the chain head as an anchor.
+    audit_logger.info(
+        "audit_event",
+        extra={"audit": {k: record[k] for k in AUDIT_FIELDS if k != "timestamp"}, "chain_hash": chain_hash},
     )
 
 
@@ -651,23 +763,45 @@ def _insert_lease(
     resource: str,
     ttl_seconds: float,
     agent_id: str | None,
-) -> tuple[str, str]:
-    """Insert a lease and its audit event using the caller's transaction."""
+    workload_id: str | None = None,
+    token_format: str = TOKEN_FORMAT_OPAQUE,
+    store_row: bool = True,
+) -> dict:
+    """Insert a lease and its audit event using the caller's transaction.
+
+    Returns ``{"token", "token_hash", "lease_id", "expires_at"}``. ``token`` is the
+    256-bit single-use secret; for signed leases it becomes the token's nonce.
+    ``store_row=False`` is used by external lease stores (Redis) that keep the
+    replay state themselves while SQLite keeps the task claim and audit trail.
+    """
+    if token_format not in (TOKEN_FORMAT_OPAQUE, TOKEN_FORMAT_SIGNED):
+        raise ValueError("token_format must be 'opaque' or 'signed'")
     token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     lease_id = secrets.token_urlsafe(12)
     expires_at = time.time() + ttl_seconds
 
-    conn.execute(
-        """
-        INSERT INTO leases (
-            lease_id, token_hash, task_id, action, resource,
-            expires_at, status, agent_id
+    if store_row:
+        conn.execute(
+            """
+            INSERT INTO leases (
+                lease_id, token_hash, task_id, action, resource,
+                expires_at, status, agent_id, workload_id, token_format
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'issued', ?, ?, ?)
+            """,
+            (
+                lease_id,
+                token_hash,
+                task_id,
+                action,
+                resource,
+                expires_at,
+                agent_id,
+                workload_id,
+                token_format,
+            ),
         )
-        VALUES (?, ?, ?, ?, ?, ?, 'issued', ?)
-        """,
-        (lease_id, token_hash, task_id, action, resource, expires_at, agent_id),
-    )
     # Route through the public audit API while passing the active connection.
     # This keeps the audit insert in the lease transaction and ensures audit
     # failures propagate so the lease insert is rolled back.
@@ -681,7 +815,12 @@ def _insert_lease(
         db_path=conn,
         agent_id=agent_id,
     )
-    return token, lease_id
+    return {
+        "token": token,
+        "token_hash": token_hash,
+        "lease_id": lease_id,
+        "expires_at": expires_at,
+    }
 
 
 def issue_lease(
@@ -696,9 +835,9 @@ def issue_lease(
     _validate_lease_inputs(task_id, action, resource, ttl_seconds)
     with connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        token, _ = _insert_lease(
+        token = _insert_lease(
             conn, task_id, action, resource, ttl_seconds, agent_id
-        )
+        )["token"]
     return token
 
 
@@ -711,53 +850,133 @@ def issue_lease_for_task(
     db_path=DEFAULT_DB,
 ):
     """Atomically claim an approved task and issue its one agent-bound lease."""
+    return issue_lease_record_for_task(
+        task_id, agent_id, action, resource, ttl_seconds=ttl_seconds, db_path=db_path
+    )["token"]
+
+
+def _claim_task(conn: sqlite3.Connection, task_id, agent_id, action, resource) -> None:
+    """Check and claim an approved task inside the caller's write transaction."""
+    task = conn.execute(
+        """
+        SELECT agent_id, action, resource, expires_at, status
+        FROM tasks WHERE task_id = ?
+        """,
+        (task_id,),
+    ).fetchone()
+
+    if task is None:
+        raise TaskUnavailableError("not_found", "Task not found")
+    if task["agent_id"] != agent_id:
+        raise TaskUnavailableError(
+            "agent_mismatch", "Authenticated agent does not own this task"
+        )
+    if task["action"] != action or task["resource"] != resource:
+        raise TaskUnavailableError(
+            "scope_mismatch", "Requested scope does not match approved task"
+        )
+    if task["expires_at"] is None or task["expires_at"] <= time.time():
+        raise TaskUnavailableError("expired", "Task approval has expired")
+
+    claimed = conn.execute(
+        "UPDATE tasks SET status = ? WHERE task_id = ? AND status = ?",
+        (TASK_LEASED, task_id, TASK_APPROVED),
+    ).rowcount
+    if claimed != 1:
+        raise TaskUnavailableError(
+            "already_used", "Task has already been used to issue a lease"
+        )
+
+
+def issue_lease_record_for_task(
+    task_id,
+    agent_id,
+    action,
+    resource,
+    ttl_seconds=60,
+    db_path=DEFAULT_DB,
+    *,
+    workload_id=None,
+    token_format=TOKEN_FORMAT_OPAQUE,
+    after_insert=None,
+):
+    """Claim an approved task and issue its lease; return the full lease record.
+
+    ``workload_id`` binds the lease to one workload (pod). ``after_insert`` is an
+    optional callback ``(record) -> None`` run inside the same transaction; an
+    exception there (for example a Redis write failing) rolls everything back.
+    """
     if not agent_id:
         raise ValueError("agent_id is required")
     _validate_lease_inputs(task_id, action, resource, ttl_seconds)
 
     with connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        task = conn.execute(
-            """
-            SELECT agent_id, action, resource, expires_at, status
-            FROM tasks WHERE task_id = ?
-            """,
-            (task_id,),
-        ).fetchone()
-
-        if task is None:
-            raise TaskUnavailableError("not_found", "Task not found")
-        if task["agent_id"] != agent_id:
-            raise TaskUnavailableError(
-                "agent_mismatch", "Authenticated agent does not own this task"
-            )
-        if task["action"] != action or task["resource"] != resource:
-            raise TaskUnavailableError(
-                "scope_mismatch", "Requested scope does not match approved task"
-            )
-        if task["expires_at"] is None or task["expires_at"] <= time.time():
-            raise TaskUnavailableError("expired", "Task approval has expired")
-
-        claimed = conn.execute(
-            "UPDATE tasks SET status = ? WHERE task_id = ? AND status = ?",
-            (TASK_LEASED, task_id, TASK_APPROVED),
-        ).rowcount
-        if claimed != 1:
-            raise TaskUnavailableError(
-                "already_used", "Task has already been used to issue a lease"
-            )
-
-        token, _ = _insert_lease(
-            conn, task_id, action, resource, ttl_seconds, agent_id
+        _claim_task(conn, task_id, agent_id, action, resource)
+        record = _insert_lease(
+            conn,
+            task_id,
+            action,
+            resource,
+            ttl_seconds,
+            agent_id,
+            workload_id=workload_id,
+            token_format=token_format,
+            store_row=after_insert is None,
         )
+        record.update(
+            task_id=task_id,
+            agent_id=agent_id,
+            action=action,
+            resource=resource,
+            workload_id=workload_id,
+            token_format=token_format,
+        )
+        if after_insert is not None:
+            after_insert(record)
 
-    return token
+    return record
 
 
-def consume_lease(token, db_path=DEFAULT_DB, agent_id=None):
-    """Consume a valid lease once; optionally bind consumption to its owning agent."""
+def consume_lease(
+    token,
+    db_path=DEFAULT_DB,
+    agent_id=None,
+    *,
+    workload_id=None,
+    lease_id=None,
+    token_format=None,
+):
+    """Consume a valid lease once; optionally bind consumption to its owner.
+
+    ``agent_id``/``workload_id``/``lease_id`` must all match when given.
+    ``token_format="signed"`` consumes only signed leases (the caller verified the
+    signature); ``"opaque"`` refuses signed leases, so a nonce lifted out of a
+    signed token cannot be spent without its signature.
+    """
     if not isinstance(token, str) or token == "":
         return None
+
+    if token.startswith("acl1."):
+        # A signed lease token: verify it, then consume the nonce it carries.
+        from shared.lease_tokens import (
+            LeaseKeyConfigError,
+            LeaseTokenError,
+            load_signer_from_env,
+            load_verifier_from_env,
+        )
+
+        try:
+            claims = load_verifier_from_env(signer=load_signer_from_env()).verify(token)
+        except (LeaseTokenError, LeaseKeyConfigError):
+            return None
+        if lease_id is not None and lease_id != claims.lease_id:
+            return None
+        token = claims.nonce
+        lease_id = claims.lease_id
+        token_format = TOKEN_FORMAT_SIGNED
+        if workload_id is None:
+            workload_id = claims.workload_id
 
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     query = """
@@ -771,6 +990,16 @@ def consume_lease(token, db_path=DEFAULT_DB, agent_id=None):
     if agent_id is not None:
         query += " AND agent_id = ?"
         params.append(agent_id)
+    if workload_id is not None:
+        query += " AND workload_id = ?"
+        params.append(workload_id)
+    if lease_id is not None:
+        query += " AND lease_id = ?"
+        params.append(lease_id)
+    if token_format == TOKEN_FORMAT_SIGNED:
+        query += " AND token_format = 'signed'"
+    elif token_format == TOKEN_FORMAT_OPAQUE:
+        query += " AND (token_format IS NULL OR token_format = 'opaque')"
     query += """
         RETURNING lease_id, task_id, action, resource, expires_at, agent_id
     """
