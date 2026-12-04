@@ -1,0 +1,33 @@
+# Seeds the fake S3 bucket (including the prompt-injection report) for the demo.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: agentcap-seed
+  namespace: agentcap-system
+spec:
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentcap-seed
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: seed
+          image: agentcap/broker:dev
+          imagePullPolicy: Never
+          command: ["python", "scripts/seed_demo_bucket.py"]
+          envFrom:
+            - configMapRef:
+                name: agentcap-policy-config
+            - secretRef:
+                name: agentcap-broker-aws
+          env:
+            - name: AWS_DEFAULT_REGION
+              value: us-east-1
+            - name: AWS_ENDPOINT_URL
+              value: http://fake-aws.agentcap-system.svc:5000
