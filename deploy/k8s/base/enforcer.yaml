@@ -1,0 +1,67 @@
+# eBPF egress enforcer: one privileged pod per node attaches cgroup/connect{4,6}
+# and cgroup/sendmsg{4,6} programs to every pod labelled agentcap.io/enforce=true.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: agentcap-enforcer
+  namespace: agentcap-node
+  labels:
+    app.kubernetes.io/name: agentcap-enforcer
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentcap-enforcer
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentcap-enforcer
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9102"
+    spec:
+      serviceAccountName: agentcap-enforcer
+      hostPID: true
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: enforcer
+          image: agentcap/enforcer:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: GATEWAY_SERVICE
+              value: agentcap-system/agentcap-gateway
+            - name: GATEWAY_PORT
+              value: "8443"
+            - name: DNS_SERVICE
+              value: kube-system/kube-dns
+            - name: ENFORCER_MODE
+              value: enforce
+            - name: CGROUP_ROOT
+              value: /host/sys/fs/cgroup
+          ports:
+            - containerPort: 9102
+              name: metrics
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: cgroup
+              mountPath: /host/sys/fs/cgroup
+              readOnly: true
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+              mountPropagation: Bidirectional
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+      volumes:
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
