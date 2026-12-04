@@ -1,0 +1,167 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentcap-policy-config
+  namespace: agentcap-system
+data:
+  ALLOWED_S3_BUCKET: agentcap-demo
+  ALLOWED_S3_PREFIX: reports/
+  SENSITIVE_S3_PREFIXES: reports/confidential/
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agentcap-broker-data
+  namespace: agentcap-system
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentcap-broker
+  namespace: agentcap-system
+  labels:
+    app.kubernetes.io/name: agentcap-broker
+spec:
+  replicas: 1 # SQLite holds tasks/approvals/audit; see docs for HA notes
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentcap-broker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentcap-broker
+        agentcap.io/component: broker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+    spec:
+      serviceAccountName: agentcap-broker
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: broker
+          image: agentcap/broker:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          envFrom:
+            - configMapRef:
+                name: agentcap-policy-config
+            # Static AWS keys exist only for kind/local demos; on EKS the broker
+            # gets credentials from EKS Pod Identity (or IRSA) and this is absent.
+            - secretRef:
+                name: agentcap-broker-aws
+                optional: true
+          env:
+            - name: AGENTCAP_ENV
+              value: production
+            - name: BROKER_REQUIRE_GATEWAY
+              value: "true"
+            - name: LEASE_REQUIRE_SIGNED
+              value: "true"
+            - name: LEASE_STORE
+              value: redis
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: agentcap-redis
+                  key: password
+            - name: REDIS_URL
+              value: redis://:$(REDIS_PASSWORD)@agentcap-redis.agentcap-system.svc:6379/0
+            - name: DATABASE_PATH
+              value: /data/agentcap.db
+            - name: AUDIT_EXPORT_DIR
+              value: /data/audit-export
+            - name: LEASE_SIGNING_KEY_FILE
+              value: /etc/agentcap/lease/signing.pem
+            - name: ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agentcap-admin
+                  key: admin-api-key
+            - name: GATEWAY_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: agentcap-internal
+                  key: gateway-shared-secret
+            - name: AGENT_KEYS_FILE
+              value: /etc/agentcap/keys/agent-keyring.json
+            - name: AWS_ROLE_ARN
+              valueFrom:
+                configMapKeyRef:
+                  name: agentcap-aws
+                  key: AWS_ROLE_ARN
+            - name: AWS_DEFAULT_REGION
+              valueFrom:
+                configMapKeyRef:
+                  name: agentcap-aws
+                  key: AWS_DEFAULT_REGION
+            - name: AWS_ENDPOINT_URL # kind demo only: points boto3 at the moto fake
+              valueFrom:
+                configMapKeyRef:
+                  name: agentcap-aws
+                  key: AWS_ENDPOINT_URL
+                  optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: lease-key
+              mountPath: /etc/agentcap/lease
+              readOnly: true
+            - name: keyring
+              mountPath: /etc/agentcap/keys
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: agentcap-broker-data
+        - name: lease-key
+          secret:
+            secretName: agentcap-lease-signing
+            items:
+              - key: signing.pem
+                path: signing.pem
+        - name: keyring
+          secret:
+            secretName: agentcap-agent-keyring
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentcap-broker
+  namespace: agentcap-system
+spec:
+  selector:
+    app.kubernetes.io/name: agentcap-broker
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
