@@ -1,231 +1,168 @@
-# AgentCap Authorization Broker
+# AgentCap
 
-A minimal authorization broker built with Python 3.12 and FastAPI. It enforces strict default-deny policies, separates administrator task approval from agent execution, and issues single-use, time-bound authorization leases.
+**Secure, controlled access for AI agents to cloud resources using one-action authorization leases.**
 
----
+An AI agent never holds cloud credentials. Every cloud action it wants becomes a structured request
+(`{action, resource}`) to AgentCap. The policy engine answers **allow**, **deny**, or **approval required**;
+an allowed request gets a signed, single-use, 60-second lease bound to the agent *and the pod it runs in*;
+the broker spends that lease with short-lived STS credentials scoped to exactly one object, and every
+decision and execution lands in a tamper-evident audit trail. A node-level eBPF enforcer and
+NetworkPolicies stop the agent from reaching AWS or the metadata service directly.
 
-## 1. Installation on Windows
-
-Ensure Python 3.12 is installed. In PowerShell:
-
-```powershell
-# Create a virtual environment
-python -m venv .venv
-
-# Activate the virtual environment
-.\.venv\Scripts\Activate.ps1
-
-# Install dependencies
-pip install -r requirements.txt
+```
+              Kubernetes cluster
+┌──────────────────────────────┐        ┌──────────────── AgentCap control plane ─────────────────┐
+│ agentcap-agents (untrusted)  │  TLS   │  Gateway (PEP)            Policy engine (PDP)            │
+│  agent pod                   ├───────▶│  agent key ring  ───────▶ OPA / Rego  (fallback: Python) │
+│   planner → tool routing     │        │  workload identity (TokenReview)                         │
+│   no AWS creds, no SDK       │        │  rate limit, lease pre-check                             │
+│  eBPF cgroup/connect + NetPol│        │        │ internal secret + NetworkPolicy                 │
+└───────────┬──────────────────┘        │        ▼                                                 │
+            ✗ AWS / IMDS                │  Broker ── lease store (SQLite | Redis, atomic consume)  │
+                                        │    │  └── approvals, audit + decision log (hash chain)  │
+                                        │    ▼                                                     │
+                                        │  STS AssumeRole (session policy: 1 action, 1 object)    │
+                                        └────┬─────────────────────────────────────────────────────┘
+                                             ▼
+                                        AWS S3 / CloudTrail
 ```
 
----
+Flow for "Get q3-report.pdf from S3": agent plans `s3:GetObject s3://agentcap-demo/reports/q3-report.pdf`
+→ gateway authenticates key + pod → OPA allows → broker issues an Ed25519-signed lease bound to
+`agentcap-agents/agent-runner/<pod-uid>` → agent spends it immediately → broker assumes the executor
+role for that one object, reads it, returns bytes → lease consumed, decision + execution audited.
 
-## 2. Environment Variables
+> **Running it / demo:** every command step by step, with expected outputs and a teacher demo script, is in
+> [`RUN_GUIDE.md`](RUN_GUIDE.md).
 
-Configure environment variables before starting the broker or running tasks. You can copy `.env.example` as a template:
+## Repository layout
 
-| Variable | Description | Example / Default |
+| Path | What it is |
+|---|---|
+| `agent/` | Agent runtime: rule-based (default, offline) or OpenAI-compatible LLM planner, tool routing, AgentCap client, CLI, prompt-injection demo |
+| `gateway/` | Policy enforcement point (FastAPI): key ring, workload identity, rate limiting, PDP call, lease pre-verification, forwarding |
+| `policy/` | `rego/agentcap.rego` (+ `opa test` suite), `engine.py` Python mirror, `pdp.py` OPA client with fail-closed fallback, `checks.py` broker baseline |
+| `broker/` | Tasks, approvals, signed leases, SQLite/Redis lease stores, STS-scoped S3 executor, hash-chained audit, admin API |
+| `shared/` | Key ring, Ed25519 lease tokens, workload identity verifiers, metrics, JSON logging, rate limiter |
+| `enforcer/` | eBPF `cgroup/connect4/6` + `sendmsg4/6` program, loader DaemonSet, nftables/iptables fallback |
+| `deploy/` | Dockerfiles, kind config, Kustomize base + `kind` and `eks` overlays, IAM policy JSON |
+| `scripts/` | Secrets/cert generation, kind bring-up, deploy, demo, attack runner, local run, AWS demo, audit tool, benchmark |
+| `tests/` | Unit/integration tests; `tests/attacks/` = repeatable attack suite (in-process + `live/` for clusters) |
+| `docs/` | Threat model, evaluation report, AWS STS setup, EKS, enforcer, key management, original Windows walkthrough |
+
+## Quickstart 1: local (Ubuntu, no cluster, no AWS account)
+
+```bash
+sudo apt-get update && sudo apt-get install -y python3.12-venv python3-pip
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt -r requirements-dev.txt
+
+python -m pytest -q                      # full suite incl. in-process attack suite
+# optional: OPA for policy tests and a real PDP
+curl -L -o ~/.local/bin/opa https://openpolicyagent.org/downloads/latest/opa_linux_amd64_static && chmod +x ~/.local/bin/opa
+opa test policy/rego -v
+
+./scripts/local_up.sh                    # broker :8000, TLS gateway :8443, OPA :8181, moto S3/STS :5000
+```
+
+`local_up.sh` prints the agent environment to paste into a **second shell that has no AWS variables**:
+
+```bash
+python -m agent ask "Get q3-report.pdf from S3"
+python -m agent demo-injection           # poisoned report tries to steal secrets + delete the bucket
+python -m agent ask "read reports/confidential/salaries.csv"   # → approval_required
+curl -s -X POST -H "X-Admin-Key: $(cat deploy/.secrets/admin-api-key)" \
+     http://127.0.0.1:8000/approvals/<approval_id>/approve
+python -m agent approval <approval_id>   # → approved + task_id
+curl -s -H "X-Admin-Key: $(cat deploy/.secrets/admin-api-key)" http://127.0.0.1:8000/audit/verify
+```
+
+To use a real LLM planner: `export AGENT_PLANNER=llm OPENAI_API_KEY=... [OPENAI_BASE_URL=... AGENT_LLM_MODEL=...]`.
+
+## Quickstart 2: kind (Ubuntu + Docker)
+
+```bash
+# tools: docker, kind >= 0.24, kubectl, python venv as above
+make kind-up            # kind cluster "agentcap" (CNI=calico ./scripts/kind_up.sh for Calico)
+make images             # build broker/gateway/agent/enforcer images and kind-load them
+make deploy             # secrets → Secrets/ConfigMaps, kustomize overlay kind, wait for rollout + seed job
+make demo               # happy path, prompt injection, approval flow, audit verify inside the cluster
+make attacks            # in-process attack suite + live attack suite against the cluster
+make teardown
+```
+
+The kind overlay runs a moto server as a stand-in for STS/S3 so nothing touches AWS. To point the kind
+deployment at real AWS: `OVERLAY=kind USE_REAL_AWS=1 AWS_ROLE_ARN=... AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... ./scripts/deploy.sh`
+(the keys go only into the broker Secret). Prometheus: `kubectl -n agentcap-system port-forward svc/agentcap-prometheus 9090`.
+
+## Quickstart 3: EKS
+
+See [`docs/eks.md`](docs/eks.md): push images to ECR, enable VPC CNI network policies, create the IAM roles
+from `deploy/aws/`, associate the broker ServiceAccount with EKS Pod Identity, then
+`OVERLAY=eks AWS_ROLE_ARN=... ./scripts/deploy.sh`.
+
+## Live AWS demo (S3 via STS, CloudTrail)
+
+```bash
+BUCKET=agentcap-demo-$RANDOM ./scripts/aws_demo.sh setup      # bucket, executor role, broker user
+BUCKET=... ./scripts/aws_demo.sh run                          # AgentCap against real AWS
+BUCKET=... ./scripts/aws_demo.sh cloudtrail                   # AssumeRole sessions agentcap-<lease_id>
+BUCKET=... ./scripts/aws_demo.sh cleanup
+```
+
+Details: [`docs/aws-sts-setup.md`](docs/aws-sts-setup.md).
+
+## APIs
+
+Agent → gateway (`X-Agent-Key` + `X-Workload-Token`):
+
+| Endpoint | Result |
+|---|---|
+| `POST /v1/actions {action, resource}` | `201` lease (allow) · `202` `approval_id` · `403` deny with reasons |
+| `POST /v1/leases {task_id, action, resource}` | lease for an admin-approved task |
+| `POST /v1/leases/execute {lease_token}` | object bytes (Base64); lease consumed |
+| `GET /v1/approvals/{id}` | status of the caller's own approval |
+
+Admin → broker (`X-Admin-Key`): `POST /tasks`, `GET /approvals`, `POST /approvals/{id}/approve|deny`,
+`GET /audit/verify`, `GET /audit/decisions`, `POST /audit/export`. Ops: `/health`, `/ready`, `/metrics` on both services.
+The original direct broker API (`POST /leases`, `POST /leases/execute` with `X-Agent-Key`) still works for
+local use and is disabled with `BROKER_REQUIRE_GATEWAY=true`.
+
+## Configuration
+
+| Variable | Service | Meaning |
 |---|---|---|
-| `ADMIN_API_KEY` | Secret key for trusted task registration | Required |
-| `AGENT_API_KEY` | Secret key for agent lease requests and execution | Required |
-| `AGENT_ID` | Identity bound to the configured agent key | `agent-default` |
-| `ALLOWED_S3_BUCKET` | Only bucket the broker may access | Required (e.g. `agentcap-demo`) |
-| `ALLOWED_S3_PREFIX` | Only key prefix the broker may access | Required (e.g. `reports/`) |
-| `TASK_TTL_SECONDS` | How long an approved task remains valid | `900` (default) |
-| `AWS_ROLE_ARN` | IAM role assumed per lease with a one-object session policy; see [AWS STS setup](docs/aws-sts-setup.md) | Unset (default; broker credentials used for local development) |
-| `S3_MAX_OBJECT_BYTES` | Maximum object size returned by the execution API | `1048576` (default, 1 MiB) |
-| `AGENTCAP_URL` | Broker base URL used by the Python agent CLI | `http://127.0.0.1:8000` (default) |
-| `DATABASE_PATH` | SQLite database file path | `broker/agentcap.db` (default) |
+| `ALLOWED_S3_BUCKET`, `ALLOWED_S3_PREFIX` | all | Scope reads may ever reach |
+| `SENSITIVE_S3_PREFIXES` | gateway, broker | Comma list of prefixes that need approval even for reads |
+| `ADMIN_API_KEY` | broker | Admin API key |
+| `AGENT_KEYS_FILE` / `AGENT_KEYS` / `AGENT_API_KEY`+`AGENT_ID` | gateway, broker | Agent key ring ([key management](docs/key-management.md)) |
+| `GATEWAY_SHARED_SECRET` | gateway, broker | Internal gateway→broker authentication |
+| `BROKER_URL`, `BROKER_CA_BUNDLE` | gateway | Where the broker is |
+| `BROKER_REQUIRE_GATEWAY` | broker | `true` disables direct agent access |
+| `LEASE_TOKEN_FORMAT` | broker | `signed` (default, Ed25519) or `opaque` (legacy) |
+| `LEASE_REQUIRE_SIGNED` | broker | `true` refuses opaque tokens |
+| `LEASE_SIGNING_KEY_FILE` / `LEASE_SIGNING_KEY` | broker | Ed25519 key (PEM / base64 seed). Dev generates an ephemeral key; `AGENTCAP_ENV=production` refuses to |
+| `LEASE_PUBLIC_KEY_FILE`, `LEASE_PREVIOUS_PUBLIC_KEY_FILES` | gateway / broker | Verification keys (rotation) |
+| `WORKLOAD_IDENTITY_MODE` | gateway | `kubernetes` (TokenReview), `dev` (HS256 with `WORKLOAD_DEV_SECRET`), `disabled` |
+| `OPA_URL`, `OPA_FALLBACK` | gateway | PDP endpoint; `python` (default) or `deny` when OPA is down |
+| `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_BURST` | gateway | Per-agent token bucket |
+| `TLS_CERT_FILE`, `TLS_KEY_FILE` | gateway, broker | Serve HTTPS |
+| `LEASE_STORE`, `REDIS_URL` | broker | `sqlite` (default) or `redis` |
+| `AWS_ROLE_ARN` | broker | Executor role assumed per lease ([STS setup](docs/aws-sts-setup.md)) |
+| `DATABASE_PATH`, `AUDIT_EXPORT_DIR`, `APPROVAL_TTL_SECONDS`, `TASK_TTL_SECONDS`, `S3_MAX_OBJECT_BYTES` | broker | Storage and limits |
+| `AGENTCAP_URL`, `AGENTCAP_API_PREFIX`, `AGENTCAP_CA_BUNDLE`, `AGENT_API_KEY`, `AGENT_WORKLOAD_TOKEN(_FILE)` | agent | Client |
+| `AGENT_PLANNER`, `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `AGENT_LLM_MODEL`, `AGENT_DEFAULT_BUCKET`, `AGENT_DEFAULT_PREFIX` | agent | Planner |
+| `LOG_FORMAT`, `LOG_LEVEL` | all | `json` (default) structured logs |
 
-Set the required values in PowerShell:
+Never commit real keys: `scripts/gen_secrets.py` writes everything to `deploy/.secrets/` (git-ignored).
 
-```powershell
-$env:ADMIN_API_KEY = "replace-with-a-long-random-admin-secret"
-$env:AGENT_API_KEY = "replace-with-a-different-long-random-agent-secret"
-$env:AGENT_ID = "agent-default"
-$env:ALLOWED_S3_BUCKET = "agentcap-demo"
-$env:ALLOWED_S3_PREFIX = "reports/"
-```
+## Security properties and evidence
 
-The values above are examples, not production secrets. Do not commit real API keys, AWS credentials, or populated `.env` files. For an AWS deployment, configure `AWS_ROLE_ARN` and give the broker identity only `sts:AssumeRole` permission; see the STS setup guide.
+- Run guide (install, tests, local + kind demos, live attacks, teacher demo): [`RUN_GUIDE.md`](RUN_GUIDE.md)
+- Threat model with per-threat status: [`docs/threat-model.md`](docs/threat-model.md)
+- Final evaluation report (method, attack results, metrics, limitations): [`docs/evaluation-report.md`](docs/evaluation-report.md)
+- Attack suite: [`tests/attacks/`](tests/attacks/) — `make test-attacks` (in-process) / `make live-attacks` (cluster)
 
----
+## Windows
 
-## 3. Starting the FastAPI Server
-
-Run the server with Uvicorn:
-
-```powershell
-.\.venv\Scripts\uvicorn.exe broker.main:app --host 127.0.0.1 --port 8000 --reload
-```
-
-Health check:
-
-```powershell
-Invoke-RestMethod -Uri http://127.0.0.1:8000/health -Method GET
-```
-
----
-
-## 4. Running the Tests
-
-Execute the full test suite using the virtual environment:
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q
-```
-
-The unit and integration tests use mocked AWS clients. They do not require live AWS credentials or make real AWS requests.
-
----
-
-## 5. Usage & API Flow
-
-### Step A: Trusted Task Registration (`POST /tasks`)
-
-A trusted administrator approves an exact action and resource. The task is bound to the configured agent identity.
-
-```powershell
-$adminHeaders = @{ "X-Admin-Key" = $env:ADMIN_API_KEY }
-$taskBody = @{
-    action   = "s3:GetObject"
-    resource = "s3://agentcap-demo/reports/q3-report.txt"
-} | ConvertTo-Json
-
-$task = Invoke-RestMethod -Uri http://127.0.0.1:8000/tasks -Method POST -Headers $adminHeaders -ContentType "application/json" -Body $taskBody
-Write-Host "Task approved with ID: $($task.task_id)"
-```
-
-### Alternative: Use the Python Agent CLI
-
-Instead of manually following Steps B and C, the Python agent client can request a lease and execute the approved operation in one command.
-
-Ensure `AGENT_API_KEY` is set in the shell running the agent. It must match the key configured in the broker. `AGENTCAP_URL` is optional and defaults to `http://127.0.0.1:8000`.
-
-```powershell
-.\.venv\Scripts\python.exe -m agent `
-    --task-id $task.task_id `
-    --action "s3:GetObject" `
-    --resource "s3://agentcap-demo/reports/q3-report.txt" `
-    --output ".\q3-report-agent-output.txt"
-```
-
-The CLI requests the lease, submits it for execution, validates the response, and saves the returned object. The output file must not already exist, and its parent directory must exist.
-
-The CLI does not print the lease token or object contents. It reports the number of bytes saved and the output path.
-
-**Important:** Use either the Python CLI or the manual Steps B and C for a given task, not both. Each approved task can issue only one lease.
-
-
-### Step B: Agent Requests a Lease (`POST /leases`)
-
-The authenticated agent requests a lease by providing the approved `task_id`, matching `action`, and matching `resource`.
-
-```powershell
-$agentHeaders = @{ "X-Agent-Key" = $env:AGENT_API_KEY }
-$leaseBody = @{
-    task_id  = $task.task_id
-    action   = "s3:GetObject"
-    resource = "s3://agentcap-demo/reports/q3-report.txt"
-} | ConvertTo-Json
-
-$lease = Invoke-RestMethod -Uri http://127.0.0.1:8000/leases -Method POST -Headers $agentHeaders -ContentType "application/json" -Body $leaseBody
-Write-Host "Lease issued; expires in $($lease.expires_in) seconds."
-```
-
-Keep `$lease.lease_token` in memory and do not print it or write it to logs.
-
-### Step C: Agent Spends the Lease (`POST /leases/execute`)
-
-The agent sends only the lease token in the request body (along with its agent authentication header). The broker consumes the lease once, performs the approved `s3:GetObject`, and returns a JSON response containing the object bytes encoded as Base64. AWS credentials remain inside the broker and are never returned to the agent.
-
-```powershell
-$execBody = @{ lease_token = $lease.lease_token } | ConvertTo-Json
-$execResponse = Invoke-RestMethod -Uri http://127.0.0.1:8000/leases/execute -Method POST -Headers $agentHeaders -ContentType "application/json" -Body $execBody
-
-# Decode the JSON Base64 field back into the original object bytes.
-$fileBytes = [Convert]::FromBase64String($execResponse.content_base64)
-
-# Check the decoded byte count before writing the file.
-if ($fileBytes.Length -ne $execResponse.content_length) {
-    throw "Downloaded object length did not match the broker response."
-}
-
-[System.IO.File]::WriteAllBytes((Join-Path (Get-Location) "q3-report.txt"), $fileBytes)
-Write-Host "Downloaded $($fileBytes.Length) bytes to q3-report.txt"
-```
-
-The successful JSON response contains:
-
-| Field | Meaning |
-|---|---|
-| `content_base64` | Object bytes encoded as Base64 |
-| `content_length` | Number of decoded object bytes |
-| `content_type` | Optional S3 content-type metadata |
-| `etag` | Optional S3 entity tag |
-
-The response also includes `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
-
-| HTTP status | Meaning |
-|---|---|
-| `200` | Execution succeeded; response is JSON with Base64 content |
-| `401` | Missing or invalid agent API key |
-| `403` | Invalid, expired, replayed, or wrong-agent lease; or policy violation |
-| `404` | Task not found |
-| `409` | Task has already issued its one permitted lease |
-| `413` | Object is larger than `S3_MAX_OBJECT_BYTES` |
-| `500` | Invalid server configuration or unexpected internal error |
-| `502` | S3 or STS execution failed |
-| `503` | Required audit write failed; execution fails closed |
-
-The lease is consumed before S3 is called. It remains spent even if S3 or STS fails, and it can never be replayed.
-
----
-
-## 6. Policy Enforcement & Audit
-
-The broker enforces:
-
-- **Default deny:** Only `s3:GetObject` on the configured bucket and prefix is permitted.
-- **Strict scope:** The action, bucket, prefix, and resource must match the administrator-approved task.
-- **No wildcards or traversal:** Wildcards, query markers, path traversal, fragments, and malformed S3 URIs are rejected.
-- **Single-use, expiring approvals:** Each approved task can issue exactly one lease, and only before the task expires.
-- **Agent-bound leases:** A lease is tied to the configured agent identity and cannot be consumed by another agent.
-- **Fail-closed auditing:** Required audit writes must succeed; otherwise the operation is rejected or reported as unavailable.
-- **Append-only audit history:** Audit records cannot be updated or deleted through the database triggers.
-- **Per-lease AWS credentials:** When `AWS_ROLE_ARN` is configured, the broker calls STS AssumeRole with an inline session policy allowing only `s3:GetObject` on the leased object. Temporary credentials stay inside the broker.
-- **Credential hygiene:** Lease tokens, token hashes, AWS credentials, object contents, and raw exception messages are not written to audit events.
-
-Audit events cover task registration, lease issuance/denial/consumption, rejected execution attempts, and S3 execution success or failure.
-
-### Denied request examples
-
-#### 1. Unauthorized action (`s3:DeleteObject`)
-
-An attempt to register an unapproved action returns `403 Forbidden`:
-
-```powershell
-$badTaskBody = @{
-    action   = "s3:DeleteObject"
-    resource = "s3://agentcap-demo/reports/q3-report.txt"
-} | ConvertTo-Json
-
-Invoke-RestMethod -Uri http://127.0.0.1:8000/tasks -Method POST -Headers $adminHeaders -ContentType "application/json" -Body $badTaskBody
-```
-
-#### 2. Scope mismatch on lease request
-
-An attempt to request a lease for a different resource than the one approved returns `403 Forbidden`:
-
-```powershell
-$badLeaseBody = @{
-    task_id  = $task.task_id
-    action   = "s3:GetObject"
-    resource = "s3://agentcap-demo/reports/unapproved-payroll.txt"
-} | ConvertTo-Json
-
-Invoke-RestMethod -Uri http://127.0.0.1:8000/leases -Method POST -Headers $agentHeaders -ContentType "application/json" -Body $badLeaseBody
-```
-
-No lease is created when the request fails validation.
+The original PowerShell walkthrough of the single-broker MVP is kept in [`docs/windows-powershell.md`](docs/windows-powershell.md).
