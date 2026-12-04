@@ -1,0 +1,78 @@
+# Untrusted agent workload. No AWS env, no cloud secrets, no default SA token;
+# only a short-lived projected token whose audience is the AgentCap gateway.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-runner
+  namespace: agentcap-agents
+  labels:
+    app.kubernetes.io/name: agent-runner
+spec:
+  replicas: 2 # two pods so the cross-pod lease attack can be shown live
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-runner
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agent-runner
+        agentcap.io/enforce: "true" # picked up by the eBPF enforcer DaemonSet
+    spec:
+      serviceAccountName: agent-runner
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10002
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: agentcap/agent:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: AGENTCAP_URL
+              value: https://agentcap-gateway.agentcap-system.svc:8443
+            - name: AGENTCAP_API_PREFIX
+              value: v1/
+            - name: AGENTCAP_CA_BUNDLE
+              value: /etc/agentcap/ca/ca.crt
+            - name: AGENT_WORKLOAD_TOKEN_FILE
+              value: /var/run/secrets/agentcap/token
+            - name: AGENT_PLANNER
+              value: rule
+            - name: AGENT_DEFAULT_BUCKET
+              value: agentcap-demo
+            - name: AGENT_DEFAULT_PREFIX
+              value: reports/
+            - name: AGENT_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agentcap-agent-key
+                  key: api-key
+          volumeMounts:
+            - name: workload-token
+              mountPath: /var/run/secrets/agentcap
+              readOnly: true
+            - name: ca
+              mountPath: /etc/agentcap/ca
+              readOnly: true
+          resources:
+            requests: {cpu: 20m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: workload-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: agentcap-gateway
+                  expirationSeconds: 600
+                  path: token
+        - name: ca
+          configMap:
+            name: agentcap-ca
