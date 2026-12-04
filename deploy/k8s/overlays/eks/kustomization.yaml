@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# EKS: images from ECR, broker credentials from EKS Pod Identity (or IRSA),
+# no static AWS keys and no fake AWS. See docs/eks.md.
+resources:
+  - ../../base
+images:
+  - name: agentcap/broker
+    newName: ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/agentcap/broker
+    newTag: v1
+  - name: agentcap/gateway
+    newName: ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/agentcap/gateway
+    newTag: v1
+  - name: agentcap/agent
+    newName: ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/agentcap/agent
+    newTag: v1
+  - name: agentcap/enforcer
+    newName: ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/agentcap/enforcer
+    newTag: v1
+patches:
+  - path: broker-serviceaccount.yaml
+  - target:
+      kind: PersistentVolumeClaim
+      name: agentcap-broker-data
+    patch: |-
+      - op: add
+        path: /spec/storageClassName
+        value: gp3
