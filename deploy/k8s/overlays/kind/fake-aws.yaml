@@ -1,0 +1,64 @@
+# kind-only stand-in for AWS STS + S3 (moto server) so the demo runs offline.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fake-aws
+  namespace: agentcap-system
+  labels:
+    app.kubernetes.io/name: fake-aws
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fake-aws
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fake-aws
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: moto
+          image: motoserver/moto:5.2.6
+          ports:
+            - containerPort: 5000
+              name: http
+          resources:
+            requests: {cpu: 20m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fake-aws
+  namespace: agentcap-system
+spec:
+  selector:
+    app.kubernetes.io/name: fake-aws
+  ports:
+    - name: http
+      port: 5000
+      targetPort: http
+---
+# Only the broker (and the seed job) may reach the fake AWS endpoint.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: fake-aws-ingress-from-broker
+  namespace: agentcap-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: fake-aws
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentcap-broker
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: agentcap-seed
+      ports:
+        - protocol: TCP
+          port: 5000
