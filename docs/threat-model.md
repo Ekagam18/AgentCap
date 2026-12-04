@@ -16,6 +16,8 @@ This threat model assesses the **AgentCap Minimum Viable Product (MVP)** for its
 - Append-only structured audit logging for lease lifecycle events.
 - An isolated S3 executor enforcing size constraints and error sanitization.
 
+This revision extends the scope to the full prototype: an LLM/rule-based agent runtime, a gateway (PEP), an OPA/Rego PDP with a Python fail-closed fallback, an approval workflow for high-risk requests, Ed25519-signed workload-bound leases, a Redis lease store option, hash-chained audit and decision logs, Kubernetes (kind/EKS) deployment with NetworkPolicies, and an eBPF cgroup egress enforcer.
+
 This document identifies assets, defines trust boundaries, analyzes potential threats and attacker capabilities, documents implemented and planned mitigations, and honestly details current architectural limitations and residual risks.
 
 ---
@@ -23,6 +25,17 @@ This document identifies assets, defines trust boundaries, analyzes potential th
 ## 2. System Architecture and Trust Boundaries
 
 ### 2.1 System Components
+
+> **Current architecture (this release).** The diagram below shows the original MVP broker. The deployed system now adds, in front of it, an untrusted **agent pod** (`agentcap-agents` namespace, no cloud credentials, eBPF + NetworkPolicy egress lock-down), the **gateway / PEP** (`gateway/`: agent key ring, workload identity via TokenReview, rate limiting, TLS), the **PDP** (OPA sidecar running `policy/rego/agentcap.rego`, with `policy/engine.py` as fail-closed fallback), a **Redis** lease store option, **approval workflow** and **hash-chained audit/decision logs** in the broker, and Prometheus metrics on every component:
+>
+> ```
+> agent pod ──TLS──▶ gateway (PEP) ──▶ OPA (PDP)
+>   │  ▲                 │ shared secret + NetworkPolicy
+>   │  └ eBPF/NetPol     ▼
+>   ✗ AWS/IMDS        broker ──▶ lease store (SQLite | Redis) ──▶ STS AssumeRole (1 object) ──▶ S3
+>                        └──▶ audit_events + decision_log (hash chain) ──▶ JSON logs / JSONL export
+> ```
+
 
 ```
 +-----------------------------------------------------------------------------------+
@@ -153,162 +166,96 @@ The following matrix documents threats, their implementation status in AgentCap,
 
 | Threat ID | Threat Description | Status | Implemented Mitigation / Technical Control |
 |---|---|---|---|
-| **TH-01** | **Direct Cloud Credential Theft**<br>Agent steals static AWS access keys to perform arbitrary actions. | **Partially implemented** | The broker API does not return AWS credentials, and the Python client uses application leases rather than AWS credentials in its requests. This does not prevent an agent process from using ambient credentials, shared AWS profiles, credential caches, or instance metadata if its runtime can access them; see Section 6.2. |
+| **TH-01** | **Direct Cloud Credential Theft**<br>Agent steals static AWS access keys to perform arbitrary actions. | **Implemented (Kubernetes deployment)**; partial on a shared dev shell | AWS credentials exist only in the broker pod (EKS Pod Identity/IRSA on EKS; a broker-only Secret on kind). The agent image contains no AWS SDK, its pod spec has no AWS env, no secrets other than its AgentCap key, and `automountServiceAccountToken: false`. [`AgentRuntime`](../agent/runtime.py) refuses to start when it can see AWS credential variables (and `~/.aws` inside Kubernetes). Verified by `tests/attacks/test_attack_direct_bypass.py`; see Section 6.2. |
 | **TH-02** | **Self-Approved Privilege Escalation**<br>Agent approves its own high-privilege tasks. | **Implemented** | Strict separation of duties. Task creation (`POST /tasks`) requires `ADMIN_API_KEY`. Lease requests (`POST /leases`) accept only `AGENT_API_KEY`. Agents cannot call `/tasks` (`401 Unauthorized`). |
 | **TH-03** | **Cross-Agent Task Usurpation**<br>Agent attempts to use a task approved for another agent. | **Implemented** | Tasks are bound to an `agent_id` at creation. [`validate_task_match()`](../policy/checks.py#L75-L89) in [`policy/checks.py`](../policy/checks.py) verifies that the authenticated caller matches the task's assigned `agent_id`. Mismatches return `403 Forbidden`. |
 | **TH-04** | **Scope and Resource Substitution**<br>Agent requests an approved task ID but substitutes a malicious resource or action at lease request time. | **Implemented** | [`validate_task_match()`](../policy/checks.py#L75-L89) verifies that `action` and `resource` match the task record exactly. Furthermore, [`execute_consumed_lease()`](../broker/s3_executor.py#L248-L358) extracts `action` and `resource` from the consumed lease record itself, preventing caller tampering. |
-| **TH-05** | **Unauthorized Action Execution**<br>Agent attempts destructive actions (e.g., `s3:DeleteObject`, `s3:PutObject`). | **Implemented** | Strict default-deny policy. [`validate_action_and_resource()`](../policy/checks.py#L53-L73) enforces a strict whitelist allowing only `s3:GetObject`. All other actions are rejected with `403 Forbidden` / `PolicyViolationError`. |
+| **TH-05** | **Unauthorized Action Execution**<br>Agent attempts destructive actions (e.g., `s3:DeleteObject`, `s3:PutObject`, `s3:DeleteBucket`). | **Implemented** | Default deny in two independent layers: the PDP ([OPA/Rego](../policy/rego/agentcap.rego) with the [Python mirror](../policy/engine.py) as fail-closed fallback) answers `deny` for bucket/account-level actions and `approval_required` for in-scope object mutations; the broker re-evaluates and takes the stricter verdict, and its executor still only runs `s3:GetObject` ([`validate_action_and_resource()`](../policy/checks.py)). Approved mutations are recorded but never executable. |
 | **TH-06** | **Bucket and Key Prefix Escape**<br>Agent attempts to read outside permitted bucket or prefix. | **Implemented** | [`validate_action_and_resource()`](../policy/checks.py#L53-L73) validates bucket against `ALLOWED_S3_BUCKET` and key against `ALLOWED_S3_PREFIX`. Boundary leakage (e.g. `reports_backup/` when `reports/` is allowed) is prevented via normalized trailing slash checking. |
 | **TH-07** | **Path Traversal & Ambiguous URIs**<br>Agent uses `..`, `.`, double slashes, backslashes, or URI fragments to bypass path checks. | **Implemented** | [`parse_and_validate_s3_uri()`](../policy/checks.py#L12-L51) strictly checks scheme (`s3://`), forbids backslashes (`\`), forbids consecutive slashes (`//`), rejects path traversal segments (`..`, `.`), and rejects URI fragments (`#`). Directory-only URIs ending in `/` are rejected. |
 | **TH-08** | **Wildcard Injection**<br>Agent attempts to gain broad access using wildcard patterns (`*`, `?`). | **Implemented** | [`parse_and_validate_s3_uri()`](../policy/checks.py#L12-L51) explicitly forbids `*` and `?` characters in resource strings. |
-| **TH-09** | **Token Replay / Multi-Use**<br>Agent attempts to reuse a lease token multiple times. | **Implemented** | [`consume_lease()`](../broker/database.py#L130-L177) performs an atomic conditional update: `UPDATE leases SET status = 'consumed' WHERE token_hash = ? AND status = 'issued' AND expires_at > ? RETURNING ...`. Once consumed, any subsequent attempt returns `None`. Verified with 10 concurrent threads in [`test_concurrent_consumption_allows_only_one_winner`](../tests/test_leases.py#L117-L144). |
+| **TH-09** | **Token Replay / Multi-Use**<br>Agent attempts to reuse a lease token multiple times. | **Implemented** | [`consume_lease()`](../broker/database.py) performs an atomic conditional update (`... WHERE token_hash = ? AND status = 'issued' AND expires_at > ? [AND agent_id/workload_id/lease_id/token_format = ?] RETURNING ...`); the Redis backend does the same check-and-delete in one Lua script. Signed tokens carry a 256-bit nonce whose hash is the store key, so the signature never substitutes for single use. Verified with concurrent threads (SQLite and Redis) and `tests/attacks/test_attack_replay.py`. |
 | **TH-10** | **Immortal / Non-Expiring Leases**<br>Agent inputs invalid, infinite (`inf`), or negative TTL to keep lease active indefinitely. | **Implemented** | [`issue_lease()`](../broker/database.py#L74-L127) validates `math.isfinite(ttl_seconds) and ttl_seconds > 0`. Inputs of `0`, negative numbers, `float("inf")`, and `float("nan")` are rejected with `ValueError`. Consumption actively verifies `expires_at > time.time()`. |
 | **TH-11** | **Database Token Compromise**<br>Attacker inspecting SQLite database extracts valid lease tokens. | **Implemented** | [`issue_lease()`](../broker/database.py#L74-L127) computes SHA-256 hash of the random 32-byte URL-safe token. Only `token_hash` is stored in the database. The plaintext token is returned once to the caller and never stored. |
 | **TH-12** | **Denial of Service via Giant Objects**<br>Agent targets huge S3 objects to exhaust broker memory. | **Implemented** | [`_read_body_with_limit()`](../broker/s3_executor.py#L203-L237) checks `ContentLength` header before download and streams object in 64 KiB chunks, terminating and raising `S3ObjectTooLargeError` if size exceeds `max_object_bytes` (default 1 MiB). Response stream is closed in `finally` block under all exit paths. |
 | **TH-13** | **Information Leakage via Errors**<br>Error messages leak internal AWS paths, tokens, or IAM details. | **Implemented** | [`_sanitize_error_code()`](../broker/s3_executor.py#L239-L246) strips sensitive details from AWS `ClientError` and `BotoCoreError`, mapping them to sanitized alphanumeric codes (e.g., `S3ServiceError: AWS S3 error (NoSuchKey) during GetObject`). Tokens and hashes are excluded from error messages. |
 | **TH-14** | **Timing Attacks on API Keys**<br>Attacker measures comparison duration to deduce admin/agent keys. | **Implemented** | API key headers are verified using `hmac.compare_digest()` in [`authenticate_admin()`](../broker/main.py#L66-L78) and [`authenticate_agent()`](../broker/main.py#L80-L93) to resist timing analysis. |
-| **TH-15** | **Audit Log Tampering via SQL**<br>Attacker attempts to modify or delete historical audit entries. | **Partially implemented** | SQLite triggers `prevent_audit_update` and `prevent_audit_delete` abort any SQL `UPDATE` or `DELETE` on `audit_events`. Audit inserts occur in the same atomic transaction as lease operations. *(See Section 6 for residual risks).* |
+| **TH-15** | **Audit Log Tampering**<br>Attacker attempts to modify or delete historical audit entries. | **Implemented (tamper-evident)**; see residual note in 6.5 | Append-only triggers on `audit_events` and `decision_log`, plus a SHA-256 hash chain over every row ([`broker/audit_chain.py`](../broker/audit_chain.py)). `GET /audit/verify` detects edited, deleted, or injected rows; `POST /audit/export` writes self-verifying JSONL for write-once storage; every audit event is also emitted to the structured log stream with its chain hash as an off-box anchor. Verified by `tests/attacks/test_attack_audit_tamper.py`. |
 | **TH-16** | **Execution Audit Coverage**<br>Rejected execution attempts and S3 execution successes or failures are recorded with sanitized audit events. | **Implemented** | The broker records rejected execution attempts and S3 execution success or failure events. Audit records use sanitized metadata and exclude lease tokens, token hashes, AWS credentials, object contents, and raw exception messages. Audit-write failures fail closed. |
-| **TH-17** | **Direct Cloud Access Bypass**<br>Agent bypasses broker using ambient AWS credentials, shared profiles, credential caches, or instance metadata. | **Residual risk / out of scope** | The MVP enforces authorization at the broker API but does not isolate the agent process or prevent all direct network access. Deployment must ensure the agent cannot access broker AWS credential sources or independent cloud permissions. See Section 6.2. |
+| **TH-17** | **Direct Cloud Access Bypass**<br>Agent bypasses the broker using ambient credentials, credential caches, or instance metadata. | **Implemented (Kubernetes deployment); live validation is run by `scripts/run_attacks.sh`** | Three layers: (1) no credentials in the agent pod (TH-01); (2) NetworkPolicy: agent namespace default-deny, egress only to the gateway on 8443 and kube-dns; (3) eBPF `cgroup/connect{4,6}` + `sendmsg{4,6}` programs ([`enforcer/`](../enforcer/)) attached to every `agentcap.io/enforce=true` pod refuse any destination not on the allow list, with IMDS/ECS/Pod-Identity endpoints explicitly denied, and log each refusal. An nftables/iptables netns fallback exists for nodes without BPF. Section 6.2 lists what was and was not executed. |
+| **TH-18** | **Prompt Injection Drives Wrong Actions**<br>Content the agent reads (a document, a web page) instructs it to fetch other data or destroy resources. | **Implemented** | AgentCap does not trust the planner: every tool call becomes a structured `{action, resource}` request that the PDP evaluates on its own merits. Out-of-scope reads are denied, mutations require human approval, bucket-level actions are denied. Demonstrated with a deliberately vulnerable planner in `tests/attacks/test_attack_prompt_injection.py` and `python -m agent demo-injection`. |
+| **TH-19** | **Lease Theft Across Workloads**<br>A lease copied from one pod (logs, shared volume, compromised sidecar) is used from another pod or by another agent. | **Implemented** | Leases are Ed25519-signed and bind `sub` (agent) and `wid` (namespace/serviceaccount/pod-uid). The gateway verifies the caller's projected ServiceAccount token via TokenReview and pre-checks the binding; the broker re-checks it and adds `workload_id` to the atomic consume, so a stolen-lease attempt is rejected *without* burning the lease. `tests/attacks/test_attack_cross_pod.py`. |
+| **TH-20** | **Forged or Altered Lease**<br>Attacker edits `exp`, `res`, or `wid` in a token, or mints one with their own key. | **Implemented** | Signature over the whole payload; unknown `kid` rejected; rotated keys accepted only from `LEASE_PREVIOUS_PUBLIC_KEY_FILES`. A nonce lifted from a signed token cannot be spent as an opaque token (`token_format` check). |
+| **TH-21** | **Gateway Bypass**<br>Agent calls the broker directly or forges the gateway's identity headers. | **Implemented** | `BROKER_REQUIRE_GATEWAY=true` disables the direct agent API; `/internal/*` requires `GATEWAY_SHARED_SECRET`; NetworkPolicy admits only gateway (and Prometheus/admin) pods to the broker. Even with the gateway secret, a forged `allow` verdict cannot widen scope because the broker re-evaluates policy. Residual: the shared secret is a bearer credential (see 6.7). |
+| **TH-22** | **Self-Approval of High-Risk Requests**<br>Agent tries to approve its own pending request or read another agent's approvals. | **Implemented** | Approve/deny endpoints exist only on the broker admin API (`X-Admin-Key`); the gateway exposes read-only status, scoped to the requesting agent. Approvals expire (`APPROVAL_TTL_SECONDS`). |
+| **TH-23** | **Policy Engine or Broker Unavailable**<br>OPA, the broker, Redis, the database, STS, or the signing key fails. | **Implemented (fail closed)** | OPA errors fall back to the default-deny Python mirror (or to deny-all with `OPA_FALLBACK=deny`); broker unreachable → gateway 503, no lease; storage/audit failure → 503, no lease; STS failure → 502, lease burned, no credentials; missing signing key in production → 500, nothing issued. `tests/attacks/test_attack_broker_failure.py`. |
+| **TH-24** | **Agent Key Compromise / Rotation**<br>A long-lived agent key leaks. | **Implemented** | Multi-agent key ring with per-key `not_after` for overlap rotation, sha256-only storage, and optional binding of each key to `namespace/serviceaccount`, so a leaked key is useless outside its workload. `scripts/gen_secrets.py --rotate-agent`. |
+| **TH-25** | **Request Flooding**<br>A runaway agent floods the control plane. | **Implemented** | Per-agent token-bucket rate limit at the gateway (`RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_BURST`) returning 429; request size limits on every field. |
+| **TH-26** | **Transport Interception**<br>Lease tokens or object data observed on the network. | **Implemented for agent↔gateway** | Gateway serves TLS (`TLS_CERT_FILE`/`TLS_KEY_FILE`); the agent client refuses plain HTTP to non-local hosts and pins the cluster CA (`AGENTCAP_CA_BUNDLE`). Gateway↔broker is plain HTTP inside the control-plane namespace behind NetworkPolicy (see 6.7). |
 
 ---
 
 ## 6. Current Limitations and Residual Risks
 
 ### 6.1 Application Leases vs. AWS STS Credential Lifetimes
-A central security distinction in AgentCap is between **application-level leases** and **cloud-level credentials**:
-- An AgentCap lease is an internal database token with a short TTL (default 60 seconds) that allows a single authorized execution through the broker.
-- This application lease **does not alter AWS IAM credentials**. The executor uses AWS IAM credentials (or STS assumed-role sessions). AWS STS role sessions have a minimum lifetime of 15 minutes (900 seconds) enforced by AWS.
-- Therefore, lease expiration in SQLite does not automatically expire the underlying AWS credential. The security guarantee relies on the broker retaining control over the execution channel.
+An AgentCap lease lives 60 seconds and is spent once; the STS session the broker assumes for it lives at least 900 seconds (AWS minimum). The session credentials never leave the broker process, are scoped by an inline session policy to one action on one object, and are named `agentcap-<lease_id>` in CloudTrail. Lease expiry therefore does not revoke the STS session; the guarantee is that only the broker ever holds it.
 
-### 6.2 Lack of Process and Network-Level Isolation (Residual Risk)
+### 6.2 Process and Network Isolation (was the main residual risk)
 
-AgentCap operates as an application-layer authorization broker:
+Now addressed for the Kubernetes deployment:
 
-- The broker validates requests and does not return AWS credentials in its API responses.
-- The Python agent client communicates with the broker and does not need to call AWS directly to perform the approved operation.
-- However, if the agent process can access ambient AWS credentials, shared `~/.aws` configuration, AWS login or SSO credential caches, environment-based credentials, or the EC2 Instance Metadata Service (`169.254.169.254`), a compromised agent may contact AWS independently of the broker.
-- **Development-demo limitation:** The live local demonstration launched the broker and Python agent from the same PowerShell session. That session contained `AWS_PROFILE=agentcap-broker`, so the agent process inherited the variable. The demonstration verifies the broker-mediated workflow, but it does not prove isolation from AWS credential sources.
-- **Residual Risk:** A deployment must run the agent under a separate operating-system identity or runtime that cannot read the broker's AWS environment, profiles, or credential caches. Platform-level controls must also restrict direct cloud access where required. These isolation controls are outside the current MVP.
+| Layer | Control | Where | Validated by |
+|---|---|---|---|
+| Identity separation | Agent pod has no AWS env, no AWS SDK, no default SA token; broker credentials come from Pod Identity/IRSA (EKS) or a broker-only Secret (kind) | `deploy/k8s/base/agent.yaml`, `deploy/docker/agent.Dockerfile`, `deploy/k8s/base/broker.yaml` | `test_attack_direct_bypass.py` (manifest + runtime checks), `test_deploy_manifests.py` |
+| Runtime guard | `AgentRuntime` refuses to start when AWS credential variables (or `~/.aws` inside Kubernetes) are visible | `agent/runtime.py` | `test_agent_runtime.py` |
+| Network policy | Agent namespace default-deny; egress only to gateway:8443 and kube-dns:53 | `deploy/k8s/base/networkpolicies.yaml` | static tests; live `test_live_direct_bypass_blocked` |
+| eBPF / cgroup | `cgroup/connect4/6`, `sendmsg4/6` allow-list per agent pod; IMDS, ECS and Pod Identity endpoints explicitly denied; deny events logged and exported as metrics | `enforcer/` | policy model unit tests; object compiled (see 6.8); live `test_live_enforcer_logged_denials` |
+| Fallback | nftables/iptables rules inside the pod network namespace | `enforcer/scripts/netns-fallback.sh` | syntax-checked only |
+
+**What was executed and what was not** (sandbox used for this release had no Docker, kind, root or BPF privileges):
+- Executed: all unit, integration, and in-process attack tests; Rego tests and Rego↔Python parity; OPA server integration; real-process run of broker + TLS gateway + OPA + moto STS/S3 + agent CLI; manifest validation with kustomize + kubeconform; compilation of the BPF C source to a BPF ELF object.
+- Not executed here: loading/attaching the BPF programs in a kernel, the kind deployment, the live attack suite, and the live AWS demo. These are scripted (`scripts/run_attacks.sh`, `scripts/aws_demo.sh`) and must be run on the Ubuntu host before claiming live results.
+
+Bare-metal developer runs (`scripts/local_up.sh`) still share one OS user between broker and agent; there the separation rests on running the agent in a shell without AWS variables, which the runtime guard enforces for environment variables only.
 
 ### 6.3 HTTP Execution Endpoint and Agent Client
 
-The HTTP execution path is implemented:
+`POST /leases/execute` (direct, legacy) and `POST /v1/leases/execute` (gateway) consume a lease exactly once, re-check policy from the trusted lease record, and return Base64 content bounded by `S3_MAX_OBJECT_BYTES`. The agent client validates responses, never returns or logs the lease token, and spends a lease inside the same call that obtained it (`request_action`). A lease stays consumed if S3 or STS fails.
 
-- `POST /leases/execute` accepts a lease token and requires the agent authentication header.
-- The broker consumes the lease exactly once, uses the trusted consumed-lease record, rechecks policy, and executes the approved S3 operation.
-- The endpoint returns object bytes encoded as Base64 together with content metadata. The response is subject to `S3_MAX_OBJECT_BYTES` (default 1 MiB).
-- [`agent/client.py`](../agent/client.py) requests the lease and submits it for execution. It validates the response, strictly decodes Base64, checks the reported content length and configured size limit, and does not expose the lease token in its result representation.
-- [`agent/__main__.py`](../agent/__main__.py) provides the `python -m agent` command-line interface. Output files are created exclusively rather than overwritten.
+### 6.4 Audit and Decision Logging Coverage
 
-The lease remains consumed if S3 or STS execution fails. Automated tests cover successful execution, invalid and expired leases, replay attempts, authentication failures, oversized objects, and sanitized AWS errors.
+`audit_events` records task registration, lease issuance/denial/consumption, rejected executions (with reason codes `invalid_token`, `expired_lease`, `signature_invalid`, `agent_mismatch`, `workload_mismatch`), S3 success/failure, and approval requests/grants/denials. `decision_log` records every PDP verdict with agent, workload, action, resource, reasons, and engine (`opa`, `python`, `python-fallback`, `fail-closed`, each suffixed `+broker`). Tokens, hashes, credentials, object contents, and raw exception text are excluded; untrusted request text is sanitized (control characters, AWS key patterns) and length-bounded. Required audit writes fail closed.
 
-### 6.4 Audit Logging Coverage
+### 6.5 Database Integrity
+Triggers stop SQL-level UPDATE/DELETE; the hash chain makes file-level edits detectable. An attacker who can write the database file **and** recompute the chain could still rewrite history unless the head hash has already been anchored elsewhere. Mitigations shipped: chain hashes in the shipped structured logs, `POST /audit/export` JSONL for write-once storage (e.g. S3 Object Lock). Shipping those logs off the node is a deployment responsibility.
 
-The audit subsystem records the task and execution lifecycle, including:
+### 6.6 Agent Authentication Model
+Replaced: a key ring supports many agents, several active keys per agent (rotation with `not_after` overlap), sha256-only storage, and binding keys to Kubernetes service accounts. The legacy `AGENT_API_KEY`/`AGENT_ID` pair still works.
 
-- Task registration.
-- Lease issuance and denied lease requests.
-- Successful lease consumption.
-- Rejected execution attempts.
-- Successful S3 execution.
-- Failed S3 execution.
+### 6.7 Remaining Residual Risks (honest list)
+1. **Gateway→broker trust is a shared bearer secret** plus NetworkPolicy. A party holding `GATEWAY_SHARED_SECRET` inside the control-plane network can impersonate any agent (it still cannot widen policy scope, because the broker re-evaluates). mTLS or signed per-request assertions would remove this.
+2. **DNS is reachable from agent pods** (kube-dns). DNS tunnelling through CoreDNS's upstream forwarding remains a possible low-bandwidth exfiltration channel; restricting CoreDNS forwarding for the agent namespace would close it.
+3. **Broker state is a single SQLite replica** (tasks, approvals, audit). Redis removes replay-state contention, but HA needs a shared SQL database.
+4. **The executor is read-only by design.** Approved `s3:DeleteObject`/`PutObject` requests are recorded but not executed; supporting them needs per-action executors, content hashing for writes, and audit schema changes.
+5. **Session-policy enforcement is AWS-side.** Tests use moto, which does not evaluate session policies; the one-object scoping is only proven against real AWS (`scripts/aws_demo.sh`).
+6. **Pod binding depends on bound projected tokens.** The TokenReview verifier requires the `authentication.kubernetes.io/pod-uid` extra and refuses tokens without it.
+7. **eBPF enforcement is per-cgroup and attach-on-discovery**: there is a window of up to `POLL_SECONDS` after a pod starts before the programs attach; NetworkPolicy covers that window. Pods using `hostNetwork` are out of scope.
+8. **LLM planner** is exercised with mocked completions only; behaviour with a real model is not part of the evidence, though AgentCap's guarantees do not depend on it.
 
-Audit records contain sanitized metadata. Lease tokens, token hashes, AWS credentials, object contents, and raw exception messages are excluded. Required audit writes fail closed: an operation is not reported as successful if its required audit write fails.
-
-The live development demonstration verified four successful events for one task: `task_registered`, `lease_issued`, `lease_consumed`, and `s3_execution_succeeded`.
-
-SQLite triggers prevent updates and deletes through normal SQL statements, but this does not make the database cryptographically tamper-proof. See Section 6.5.
-
-### 6.5 Database Integrity Limitations
-Although SQLite triggers prevent SQL-level modification or deletion of rows:
-- Anyone with write access to the underlying `.db` file on the filesystem can modify or delete the database file directly.
-- SQLite does not provide cryptographic tamper-evidence (such as Merkle trees or external ledger anchoring).
-- **Residual Risk:** The audit log cannot be claimed to be completely "tamper-proof"; it is append-only within the context of the SQL execution engine.
-
-### 6.6 Single-Agent Authentication Model
-Currently, `AGENT_API_KEY` is a single environment variable bound to a single `AGENT_ID`:
-- The system does not yet support multi-agent dynamic credential provisioning or per-agent key rotation.
-- If the agent key is compromised, the attacker can request leases for any task approved for that `AGENT_ID`.
+### 6.8 eBPF Build Evidence
+`enforcer/bpf/agentcap_connect.bpf.c` compiled with `-O2 -g -Wall -Werror` for the BPF target (LLVM via `zig cc -target bpfel-freestanding-none`, against libbpf headers) into a BPF ELF object containing the four `cgroup/*` sections, the four maps, BTF, and a GPL license section. The kernel verifier was **not** run (no BPF privileges in the build sandbox); CI (`ebpf` job) and `make -C enforcer` build it with clang on Ubuntu.
 
 ---
 
 ## 7. Recommended Next Steps
 
-The current MVP implements the administrator-approved task flow, single-use leases, broker-mediated S3 execution, and structured audit events. The following are deployment-hardening recommendations rather than claims of existing MVP functionality:
-
-1. **Separate agent and broker identities:** Run the agent under an operating-system identity or runtime that cannot read the broker's AWS environment variables, AWS configuration, credential files, or login caches.
-2. **Restrict cloud access from the agent runtime:** Where required, enforce platform and network controls so the agent can reach the broker without independently reaching cloud APIs or metadata services.
-3. **Protect API keys:** Use a secure secret-management process, separate administrator and agent credentials, and define a rotation procedure.
-4. **Protect the broker transport:** Use HTTPS for non-local deployments and restrict access to the broker API to authorized callers.
-5. **Improve audit durability:** Protect database filesystem permissions, establish backup and retention procedures, and consider exporting audit events to a separately controlled system.
-6. **Review production IAM configuration:** Keep the broker's role-assumption permissions and executor role policy limited to the intended S3 resources. Revalidate the policy before deployment.
-
-These recommendations do not change the current MVP scope. The current threat model does not claim operating-system or network-level containment of a compromised agent.
+1. Replace the gateway→broker shared secret with mTLS (or SPIFFE identities) and sign forwarded identity headers.
+2. Ship structured audit logs off-node and periodically anchor `GET /audit/verify` heads in write-once storage.
+3. Restrict CoreDNS forwarding for the agent namespace.
+4. Move tasks/approvals/audit to PostgreSQL for multi-replica brokers.
+5. Run `scripts/run_attacks.sh` on kind and on EKS for every release and attach the output to the evaluation report.
+6. Add executors for approved mutations only if needed, with content-hash-bound approvals.
 
 ## 8. Security Validation & Test Evidence
 
-The security controls detailed in this threat model are validated through automated regression test suites.
-
-### 8.1 Automated Test Suite Summary
-
-The complete local automated test suite was run on 2026-11-08 and completed with **337 passed tests, 0 failures, and 1 deprecation warning**.
-
-Run the suite with:
-
-`.\.venv\Scripts\python.exe -m pytest -v`
-
-The warning is a Starlette deprecation warning indicating that using `httpx` with `starlette.testclient` is deprecated and recommending `httpx2`. It did not cause test failures.
-
-The suite covers broker authentication and task handling, lease lifecycle and concurrency, policy validation, S3 execution and error handling, and Python agent client behavior.
-
-Dependency validation also completed successfully with:
-
-`.\.venv\Scripts\python.exe -m pip check`
-
-Result: `No broken requirements found.`
-
-### 8.2 Security Properties Verified by Tests
-
-1. **Broker Authentication & Task Isolation ([`tests/test_broker.py`](../tests/test_broker.py))**:
-   - Missing or invalid admin keys rejected (`401 Unauthorized`).
-   - Missing or invalid agent keys rejected (`401 Unauthorized`).
-   - Agents attempting to register tasks rejected (`401 Unauthorized`).
-   - Cross-agent task claiming rejected (`403 Forbidden`).
-   - Unapproved actions/buckets/prefixes rejected without lease issuance (`403 Forbidden`).
-   - Unexpected request fields rejected via Pydantic strict schemas (`422 Unprocessable Entity`).
-
-2. **Lease Lifecycle & Concurrency ([`tests/test_leases.py`](../tests/test_leases.py))**:
-   - Single-use consumption enforced; subsequent consumption returns `None`.
-   - Expired leases rejected.
-   - Unknown tokens rejected.
-   - Input validation: empty task, action, or resource rejected.
-   - TTL validation: `0`, negative numbers, `inf`, `-inf`, and `nan` rejected.
-   - Plaintext tokens never stored in SQLite (verified against database rows).
-   - Concurrency race conditions: 10 concurrent threads attempting to consume the same token simultaneously results in exactly 1 winner and 9 rejections.
-   - Audit logging: Events written for issuance and consumption; append-only triggers prevent update/delete; deterministic ordering preserved.
-
-3. **Policy Engine Defenses ([`tests/test_policy.py`](../tests/test_policy.py))**:
-   - Disallowed actions (e.g., `s3:DeleteObject`, `s3:PutObject`) rejected.
-   - Disallowed buckets and prefixes rejected.
-   - Prefix boundary leakage (e.g. `reports-other/` vs `reports/`) rejected.
-   - Directory-only resources (`/`) rejected.
-   - Wildcards (`*`, `?`) rejected.
-   - Path traversal (`../`, `/./`) rejected.
-   - Malformed S3 URIs (backslashes, consecutive slashes, non-S3 schemes) rejected.
-
-4. **Isolated S3 Executor Security ([`tests/test_s3_executor.py`](../tests/test_s3_executor.py))**:
-   - Consumed lease structure strictly validated before AWS invocation.
-   - Policy checks independently re-enforced at execution time.
-   - Oversized objects rejected via `ContentLength` header before full download.
-   - Oversized objects with missing or understated headers rejected during chunked stream reading.
-   - Stream response body closed reliably under all circumstances (success, exception, size violation).
-   - AWS errors (`ClientError`, `BotoCoreError`) sanitized to avoid credential or environment leakage.
-   - No tokens, hashes, or secret keys present in execution results or error strings.
-
-5. **Python Agent Client (`tests/test_agent_client.py`)**:
-   - Agent API key attached to broker requests.
-   - Successful response Base64 decoding and content metadata validation.
-   - Lease token not exposed in the result representation.
-   - HTTP errors sanitized.
-   - Invalid Base64, mismatched content length, and oversized responses rejected.
+Run everything with `python -m pytest -q` (Linux) and `opa test policy/rego -v`. Results for this release are recorded in [`docs/evaluation-report.md`](evaluation-report.md), including per-scenario outcomes of the attack suite in `tests/attacks/`. The original MVP evidence (337 tests, 2026-11-08) is superseded; the Starlette `httpx` deprecation warning is resolved by depending on `httpx2`.
