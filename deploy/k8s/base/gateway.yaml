@@ -1,0 +1,142 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentcap-gateway
+  namespace: agentcap-system
+  labels:
+    app.kubernetes.io/name: agentcap-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentcap-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentcap-gateway
+        agentcap.io/component: gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8443"
+        prometheus.io/scheme: https
+    spec:
+      serviceAccountName: agentcap-gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: agentcap/gateway:dev
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8443
+              name: https
+          envFrom:
+            - configMapRef:
+                name: agentcap-policy-config
+          env:
+            - name: AGENTCAP_ENV
+              value: production
+            - name: BROKER_URL
+              value: http://agentcap-broker.agentcap-system.svc:8000
+            - name: OPA_URL
+              value: http://127.0.0.1:8181
+            - name: OPA_FALLBACK
+              value: python
+            - name: WORKLOAD_IDENTITY_MODE
+              value: kubernetes
+            - name: WORKLOAD_TOKEN_AUDIENCE
+              value: agentcap-gateway
+            - name: AGENT_KEYS_FILE
+              value: /etc/agentcap/keys/agent-keyring.json
+            - name: LEASE_PUBLIC_KEY_FILE
+              value: /etc/agentcap/lease/signing.pub.pem
+            - name: GATEWAY_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: agentcap-internal
+                  key: gateway-shared-secret
+            - name: TLS_CERT_FILE
+              value: /etc/agentcap/tls/tls.crt
+            - name: TLS_KEY_FILE
+              value: /etc/agentcap/tls/tls.key
+            - name: RATE_LIMIT_PER_MINUTE
+              value: "120"
+            - name: RATE_LIMIT_BURST
+              value: "30"
+          volumeMounts:
+            - name: keyring
+              mountPath: /etc/agentcap/keys
+              readOnly: true
+            - name: lease-pub
+              mountPath: /etc/agentcap/lease
+              readOnly: true
+            - name: tls
+              mountPath: /etc/agentcap/tls
+              readOnly: true
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: https
+              scheme: HTTPS
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: https
+              scheme: HTTPS
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+        - name: opa
+          image: openpolicyagent/opa:1.23.0-static
+          args: ["run", "--server", "--addr=127.0.0.1:8181", "--log-level=error", "/policies/agentcap.rego"]
+          volumeMounts:
+            - name: policy
+              mountPath: /policies
+              readOnly: true
+          resources:
+            requests: {cpu: 20m, memory: 48Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: keyring
+          secret:
+            secretName: agentcap-agent-keyring
+        - name: lease-pub
+          secret:
+            secretName: agentcap-lease-signing
+            items:
+              - key: signing.pub.pem
+                path: signing.pub.pem
+        - name: tls
+          secret:
+            secretName: agentcap-gateway-tls
+        - name: policy
+          configMap:
+            name: agentcap-opa-policy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentcap-gateway
+  namespace: agentcap-system
+spec:
+  selector:
+    app.kubernetes.io/name: agentcap-gateway
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https
