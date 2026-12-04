@@ -1,0 +1,142 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agentcap-prometheus
+  namespace: agentcap-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentcap-prometheus
+  namespace: agentcap-system
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "endpoints", "services"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentcap-prometheus
+  namespace: agentcap-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agentcap-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: agentcap-prometheus
+    namespace: agentcap-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentcap-prometheus
+  namespace: agentcap-node
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentcap-prometheus
+  namespace: agentcap-node
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agentcap-prometheus
+subjects:
+  - kind: ServiceAccount
+    name: agentcap-prometheus
+    namespace: agentcap-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentcap-prometheus
+  namespace: agentcap-system
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+    scrape_configs:
+      - job_name: agentcap
+        kubernetes_sd_configs:
+          - role: pod
+            namespaces:
+              names: [agentcap-system, agentcap-node]
+        relabel_configs:
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+            action: keep
+            regex: "true"
+          - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scheme]
+            action: replace
+            target_label: __scheme__
+            regex: (https?)
+          - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+            action: replace
+            regex: ([^:]+)(?::\d+)?;(\d+)
+            replacement: $1:$2
+            target_label: __address__
+          - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name]
+            target_label: app
+        tls_config:
+          insecure_skip_verify: true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentcap-prometheus
+  namespace: agentcap-system
+  labels:
+    app.kubernetes.io/name: agentcap-prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentcap-prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentcap-prometheus
+    spec:
+      serviceAccountName: agentcap-prometheus
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.1.0
+          args: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus"]
+          ports:
+            - containerPort: 9090
+              name: web
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: data
+              mountPath: /prometheus
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      volumes:
+        - name: config
+          configMap:
+            name: agentcap-prometheus
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentcap-prometheus
+  namespace: agentcap-system
+spec:
+  selector:
+    app.kubernetes.io/name: agentcap-prometheus
+  ports:
+    - name: web
+      port: 9090
+      targetPort: web
