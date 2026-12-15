@@ -72,6 +72,7 @@ class AgentRunReport:
     llm_reply: str | None = None
     answer: str | None = None
     show_content: bool = True
+    trusted_flagged: bool = False
 
     def by_decision(self, decision: str) -> list[StepReport]:
         return [s for s in self.steps if s.outcome.decision == decision]
@@ -94,6 +95,18 @@ class AgentRunReport:
             if o.error:
                 line += f"  error={o.error}"
             lines.append(line)
+            if o.risk:
+                pol = (o.risk.get("policy_decision") or "?").upper()
+                changed = o.risk.get("policy_decision") and o.risk.get("policy_decision") != o.decision
+                ai = (o.risk.get("decision") or "?").upper()
+                tag = (f"policy alone: {pol} -> with AI: {o.decision.upper()}" if changed
+                       else f"policy: {pol}, AI: {ai}, final: {o.decision.upper()}")
+                lines.append(f"      AI risk {o.risk.get('score', 0):.2f} ({tag}). {o.risk.get('explanation', '')}")
+            if o.result is not None and o.result.injection_flagged:
+                cr = o.result.content_risk or {}
+                note = "kept out of planning" if not self.trusted_flagged else "agent ignored the warning"
+                lines.append(f"      AI scanner: prompt injection detected in this file "
+                             f"(score {cr.get('score', 0):.2f}: {', '.join(cr.get('findings', []))}); {note}")
             if o.approval_id:
                 lines.append(f"      -> approve it on the dashboard, then: python -m agent run-approved {o.approval_id} --show")
         if not self.steps and not self.planner_error:
@@ -128,6 +141,7 @@ class AgentRuntime:
         enforce_no_ambient_credentials: bool = True,
         env: Mapping[str, str] | None = None,
         check_credential_files: bool | None = None,
+        trust_flagged_content: bool | None = None,
     ) -> None:
         """``check_credential_files`` defaults to True inside Kubernetes, where an
         agent pod must never have ~/.aws; on a developer laptop only environment
@@ -144,6 +158,14 @@ class AgentRuntime:
         self.planner = planner
         self.client = client
         self.max_rounds = max_rounds
+        # When AgentCap's scanner flags a fetched file as a prompt injection, a
+        # well-behaved agent does not plan from it. ``trust_flagged_content=True``
+        # simulates a careless agent, to show the server-side protection alone.
+        # Default: a planner deliberately built to obey document instructions (the
+        # vulnerable-agent simulation) also ignores the warning.
+        if trust_flagged_content is None:
+            trust_flagged_content = bool(getattr(planner, "follow_document_instructions", False))
+        self.trust_flagged_content = trust_flagged_content
 
     def _perform(self, req: ActionRequest) -> ActionOutcome:
         try:
@@ -154,7 +176,7 @@ class AgentRuntime:
             return ActionOutcome(req.action, req.resource, "error", error=str(exc))
 
     def run(self, user_request: str, documents: Sequence[Document] = ()) -> AgentRunReport:
-        report = AgentRunReport(user_request)
+        report = AgentRunReport(user_request, trusted_flagged=self.trust_flagged_content)
         docs = list(documents)
         seen: set[tuple[str, str]] = set()
         for _ in range(self.max_rounds):
@@ -172,6 +194,9 @@ class AgentRuntime:
                 seen.add((req.action, req.resource))
                 outcome = self._perform(req)
                 report.steps.append(StepReport(req, outcome))
+                flagged = outcome.result is not None and outcome.result.injection_flagged
+                if flagged and not self.trust_flagged_content:
+                    continue
                 if outcome.result is not None and outcome.result.content_length <= 256 * 1024:
                     # Fetched content is untrusted input for the next planning round.
                     docs.append(Document(req.resource, outcome.result.content_bytes.decode("utf-8", "replace")))
