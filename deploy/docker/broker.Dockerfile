@@ -8,6 +8,7 @@ WORKDIR /app
 COPY broker/ broker/
 COPY policy/ policy/
 COPY shared/ shared/
+COPY risk/ risk/
 COPY scripts/seed_demo_bucket.py scripts/seed_demo_bucket.py
 COPY agent/demo.py agent/demo.py
 RUN touch agent/__init__.py && rm -f broker/*.db
