@@ -22,6 +22,7 @@ from agent.client import AgentCapClient
 from shared.workload import issue_dev_workload_token
 
 ADMIN_KEY = "test-admin-key-0123456789"
+USER_KEY = "test-user-key-0123456789"
 AGENT_KEYS = {"agent-1": "agent-one-key-0123456789", "agent-2": "agent-two-key-0123456789"}
 GATEWAY_SECRET = "gateway-internal-secret-0123456789"
 WORKLOAD_SECRET = "dev-workload-secret-0123456789"
@@ -80,13 +81,20 @@ class ControlPlane:
     def headers(self, agent_id: str = "agent-1", pod: str = "agent-pod-a", uid: str = "uid-a", **kw) -> dict:
         return {"X-Agent-Key": AGENT_KEYS[agent_id], "X-Workload-Token": self.workload_token(pod, uid, **kw)}
 
-    def agent(self, agent_id: str = "agent-1", pod: str = "agent-pod-a", uid: str = "uid-a") -> AgentCapClient:
+    def register_intent(self, text: str, agent_id: str = "agent-1") -> str:
+        r = self.broker.post("/intents", json={"agent_id": agent_id, "text": text}, headers={"X-User-Key": USER_KEY})
+        assert r.status_code == 201, r.text
+        return r.json()["intent_id"]
+
+    def agent(self, agent_id: str = "agent-1", pod: str = "agent-pod-a", uid: str = "uid-a",
+              intent_id: str | None = None) -> AgentCapClient:
         client = AgentCapClient(
             "http://127.0.0.1:8080",
             AGENT_KEYS[agent_id],
             api_prefix="v1/",
             workload_token=self.workload_token(pod, uid),
             transport=InProcessTransport(self.gateway),
+            intent_id=intent_id,
         )
         self.clients.append(client)
         return client
@@ -138,10 +146,12 @@ def configure_env(monkeypatch, tmp_path: Path) -> tuple[Path, Ed25519PrivateKey]
         ]
     }
     for name in ("AGENT_API_KEY", "AGENT_KEYS_FILE", "OPA_URL", "LEASE_STORE", "REDIS_URL", "AGENTCAP_ENV",
-                 "LEASE_TOKEN_FORMAT", "LEASE_PREVIOUS_PUBLIC_KEY_FILES", "S3_MAX_OBJECT_BYTES"):
+                 "LEASE_TOKEN_FORMAT", "LEASE_PREVIOUS_PUBLIC_KEY_FILES", "S3_MAX_OBJECT_BYTES",
+                 "RISK_ENGINE", "RISK_REQUIRE_INTENT", "RISK_LLM", "AGENT_INTENT_ID"):
         monkeypatch.delenv(name, raising=False)
     env = {
         "ADMIN_API_KEY": ADMIN_KEY,
+        "USER_API_KEY": USER_KEY,
         "AGENT_KEYS": json.dumps(ring),
         "AGENT_ID": "agent-1",
         "ALLOWED_S3_BUCKET": BUCKET,
