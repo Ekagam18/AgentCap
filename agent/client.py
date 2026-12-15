@@ -48,6 +48,11 @@ class ExecutionResult:
     content_type: str | None = None
     etag: str | None = None
     lease_ttl: int | None = None  # seconds the one-use lease was valid for (it is already spent)
+    content_risk: dict | None = None  # AI injection scan of this object: {"flagged", "score", "findings"}
+
+    @property
+    def injection_flagged(self) -> bool:
+        return bool(self.content_risk and self.content_risk.get("flagged"))
 
     def save(self, destination: str | Path) -> Path:
         """Save without overwriting an existing file."""
@@ -68,6 +73,7 @@ class ActionOutcome:
     approval_id: str | None = None
     result: ExecutionResult | None = None
     error: str | None = None
+    risk: dict | None = None  # AI Risk Engine view: score, decision, policy_decision, explanation
 
     @property
     def succeeded(self) -> bool:
@@ -89,8 +95,12 @@ class AgentCapClient:
         workload_token: str | None = None,
         workload_token_file: str | Path | None = None,
         verify: str | bool = True,
+        intent_id: str | None = None,
     ) -> None:
-        """``api_prefix`` is ``""`` for the broker's legacy API and ``"v1/"`` for the
+        """``intent_id`` references the user's task, registered by the user side
+        (``agent.user_session.register_intent``); it is sent with every action.
+
+        ``api_prefix`` is ``""`` for the broker's legacy API and ``"v1/"`` for the
         gateway. ``workload_token_file`` is re-read on every request because
         Kubernetes rotates projected ServiceAccount tokens. ``verify`` may be a CA
         bundle path for an in-cluster gateway certificate.
@@ -140,6 +150,7 @@ class AgentCapClient:
             raise ValueError("api_prefix must be '' (broker) or 'v1/' (gateway).")
 
         self._prefix = api_prefix
+        self.intent_id = intent_id
         self._workload_token = workload_token
         self._workload_token_file = Path(workload_token_file) if workload_token_file else None
         self._max_object_bytes = max_object_bytes
@@ -173,7 +184,10 @@ class AgentCapClient:
                 token = self._workload_token_file.read_text(encoding="utf-8").strip()
             except OSError:
                 raise AgentClientError("Workload identity token is not readable.") from None
-        return {"X-Workload-Token": token} if token else {}
+        headers = {"X-Workload-Token": token} if token else {}
+        if self.intent_id:
+            headers["X-Intent-Id"] = self.intent_id
+        return headers
 
     def _post_json(
         self,
@@ -304,15 +318,16 @@ class AgentCapClient:
         if decision not in _DECISIONS or not isinstance(reasons, list):
             raise InvalidBrokerResponseError("AgentCap returned an invalid decision.")
         clean_reasons = tuple(str(r)[:64] for r in reasons[:16] if isinstance(r, str))
+        risk = _clean_risk(data.get("risk"))
         if decision == "deny":
-            return ActionOutcome(action, resource, "deny", clean_reasons)
+            return ActionOutcome(action, resource, "deny", clean_reasons, risk=risk)
         if decision == "approval_required":
             approval_id = data.get("approval_id")
             if not isinstance(approval_id, str) or not approval_id or len(approval_id) > 128:
                 raise InvalidBrokerResponseError("AgentCap returned an invalid approval id.")
-            return ActionOutcome(action, resource, "approval_required", clean_reasons, approval_id)
+            return ActionOutcome(action, resource, "approval_required", clean_reasons, approval_id, risk=risk)
         result = replace(self._execute_lease(self._validated_lease_token(data)), lease_ttl=data.get("expires_in"))
-        return ActionOutcome(action, resource, "allow", clean_reasons, result=result)
+        return ActionOutcome(action, resource, "allow", clean_reasons, result=result, risk=risk)
 
     def approval_status(self, approval_id: str) -> dict:
         """Poll an approval this agent requested (status and, once approved, task_id)."""
@@ -368,12 +383,43 @@ class AgentCapClient:
         if etag is not None and not isinstance(etag, str):
             raise InvalidBrokerResponseError("Invalid ETag metadata.")
 
+        content_risk = execution.get("content_risk")
+        if not isinstance(content_risk, dict):
+            content_risk = None
+        else:
+            findings = content_risk.get("findings")
+            content_risk = {
+                "flagged": bool(content_risk.get("flagged")),
+                "score": float(content_risk.get("score", 0) or 0),
+                "findings": [str(f)[:64] for f in findings[:16]] if isinstance(findings, list) else [],
+            }
+
         return ExecutionResult(
             content_bytes=content_bytes,
             content_length=content_length,
             content_type=content_type,
             etag=etag,
+            content_risk=content_risk,
         )
+
+
+def _clean_risk(raw: object) -> dict | None:
+    """Keep only the AI Risk Engine fields the agent may display."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict = {}
+    try:
+        out["score"] = float(raw.get("score", 0) or 0)
+    except (TypeError, ValueError):
+        out["score"] = 0.0
+    for k in ("decision", "policy_decision", "mode"):
+        v = raw.get(k)
+        out[k] = v if isinstance(v, str) and len(v) <= 32 else None
+    expl = raw.get("explanation")
+    out["explanation"] = expl[:600] if isinstance(expl, str) else ""
+    reasons = raw.get("reasons")
+    out["reasons"] = [str(r)[:64] for r in reasons[:16]] if isinstance(reasons, list) else []
+    return out
 
 
 def _connection_hint(exc: Exception) -> str:
