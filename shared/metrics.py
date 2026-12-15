@@ -13,6 +13,9 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 __all__ = [
+    "AI_DECISIONS",
+    "AI_INJECTIONS_FLAGGED",
+    "AI_QUARANTINES",
     "APPROVALS",
     "EXECUTIONS",
     "LEASES_CONSUMED",
@@ -39,6 +42,14 @@ APPROVALS = Counter("agentcap_approvals_total", "Approval workflow events", ["se
 RATE_LIMITED = Counter("agentcap_rate_limited_total", "Requests refused by rate limit", ["service"])
 WORKLOAD_AUTH_FAILURES = Counter(
     "agentcap_workload_auth_failures_total", "Workload identity failures", ["service"]
+)
+AI_DECISIONS = Counter(
+    "agentcap_ai_decisions_total", "AI Risk Engine verdicts next to the policy verdict",
+    ["service", "policy", "ai", "final"],
+)
+AI_QUARANTINES = Counter("agentcap_ai_quarantines_total", "Agents quarantined by anomaly detection", ["service"])
+AI_INJECTIONS_FLAGGED = Counter(
+    "agentcap_ai_injections_flagged_total", "Returned objects flagged for prompt injection", ["service"]
 )
 REQUESTS = Counter("agentcap_http_requests_total", "HTTP requests", ["service", "route", "status"])
 REQUEST_LATENCY = Histogram(

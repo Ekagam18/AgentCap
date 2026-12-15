@@ -285,9 +285,13 @@ def ready(client: Any = Depends(get_broker_client)) -> dict[str, str]:
     return {"status": "ready"}
 
 
+_INTENT_ID = __import__("re").compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
 @app.post("/v1/actions")
 def request_action(
     body: ActionBody,
+    x_intent_id: str | None = Header(None, alias="X-Intent-Id"),
     caller: GatewayCaller = Depends(authenticate_caller),
     pdp: PolicyDecisionPoint = Depends(get_pdp),
     client: Any = Depends(get_broker_client),
@@ -319,7 +323,11 @@ def request_action(
         "POST",
         "/internal/actions",
         caller,
-        {"action": body.action, "resource": body.resource, "verdict": verdict.to_dict()},
+        {"action": body.action, "resource": body.resource, "verdict": verdict.to_dict(),
+         # The intent id references a task the *user side* registered; an unknown,
+         # expired or foreign id is judged as high risk by the broker's AI Risk Engine.
+         "intent_id": x_intent_id if x_intent_id and _INTENT_ID.fullmatch(x_intent_id) else
+         ("invalid" if x_intent_id else None)},
     )
     if verdict.decision == DECISION_DENY and forwarded.status_code >= 500:
         # The broker only records denials; a denial stands even if it is down.

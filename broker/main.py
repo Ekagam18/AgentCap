@@ -58,6 +58,9 @@ from broker.s3_executor import (
     S3ServiceError,
 )
 from broker.lease_store import LeaseStore, LeaseStoreConfigError, lease_store_from_env
+from broker import risk_store
+from risk.engine import RiskEngine, stricter
+from risk.scanner import scan_bytes
 from broker.sts import scoped_s3_client_for_lease, validate_role_arn
 from broker.tasks import DEFAULT_TASK_TTL_SECONDS, create_task, get_task
 from policy.checks import (
@@ -149,6 +152,7 @@ class LeaseExecuteResponse(BaseModel):
     content_length: int
     content_type: str | None = None
     etag: str | None = None
+    content_risk: dict | None = None
 
 
 class PolicyVerdict(BaseModel):
@@ -165,6 +169,14 @@ class ActionRequest(BaseModel):
     action: str = Field(..., min_length=1, max_length=128)
     resource: str = Field(..., min_length=1, max_length=1024)
     verdict: PolicyVerdict
+    intent_id: str | None = Field(None, max_length=128)
+
+
+class IntentCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent_id: str = Field(..., min_length=1, max_length=128)
+    text: str = Field(..., min_length=1, max_length=1000)
+    ttl_seconds: int = Field(1800, ge=30, le=86400)
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -644,6 +656,7 @@ def _execute(
     allowed_bucket, allowed_prefix = get_policy_config()
 
     consume_kwargs: dict[str, Any] = {}
+    claims_resource: str | None = None
     token = lease_token
     if is_signed_token(lease_token):
         verifier = load_verifier_from_env(signer=get_signer())
@@ -659,6 +672,7 @@ def _execute(
             # lease presented on the direct (unverified-workload) endpoint.
             raise _reject_execution(agent_id, "workload_mismatch", db_path)
         token = claims.nonce
+        claims_resource = claims.resource
         consume_kwargs.update(lease_id=claims.lease_id, token_format=TOKEN_FORMAT_SIGNED)
         if claims.workload_id is not None:
             consume_kwargs["workload_id"] = claims.workload_id
@@ -747,12 +761,53 @@ def _execute(
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
 
+    content_risk = _scan_returned_content(
+        result.content_bytes, agent_id=agent_id, lease_id=consume_kwargs.get("lease_id"),
+        resource=claims_resource, db_path=db_path,
+    )
+
     return LeaseExecuteResponse(
         content_base64=base64.b64encode(result.content_bytes).decode("ascii"),
         content_length=result.content_length,
         content_type=result.content_type,
         etag=result.etag,
+        content_risk=content_risk,
     )
+
+
+def _scan_returned_content(data: bytes, *, agent_id: str, lease_id: str | None, resource: str | None,
+                           db_path: Path) -> dict | None:
+    """AI injection scanner: mark, audit and taint; the user still gets the file they asked for."""
+    if RiskEngine.from_env().config.mode == "off":
+        return None
+    try:
+        scan = scan_bytes(data)
+    except Exception as exc:
+        logger.error("Content scan failed: %s", type(exc).__name__)
+        return {"flagged": True, "score": 1.0, "findings": ["scanner_error"]}
+    out = scan.to_dict()
+    if not scan.flagged:
+        return out
+    metrics.AI_INJECTIONS_FLAGGED.labels(SERVICE).inc()
+    try:
+        audit_resource = resource
+        try:
+            if resource:
+                validate_action_and_resource("s3:GetObject", resource, *get_policy_config())
+        except PolicyViolationError:
+            audit_resource = None
+        record_audit_event(
+            event_type="content_injection_flagged", outcome="flagged", action="s3:GetObject",
+            resource=audit_resource, lease_id=None, db_path=db_path, agent_id=agent_id,
+            detail=(scan.findings[0] if scan.findings else "injection"),
+        )
+        intent_id = risk_store.intent_for_lease(lease_id, db_path=db_path)
+        if intent_id:
+            risk_store.taint_intent(intent_id, resource or "a fetched object", db_path=db_path)
+            out["tainted_intent"] = True
+    except Exception as exc:
+        logger.error("Content scan audit failed: %s", type(exc).__name__)
+    return out
 
 
 @app.post(
@@ -823,6 +878,71 @@ def _is_executable(action: str, resource: str) -> bool:
     return True
 
 
+def get_risk_engine() -> RiskEngine:
+    return RiskEngine.from_env()
+
+
+def authenticate_user(
+    x_user_key: str | None = Header(None, alias="X-User-Key"),
+    x_admin_key: str | None = Header(None, alias="X-Admin-Key"),
+) -> str:
+    """The *user side* (chat front-end, CLI of the human) registers intents.
+
+    Agents never hold this key, so a prompt-injected agent cannot rewrite the task.
+    """
+    user_key = os.getenv("USER_API_KEY", "")
+    admin_key = os.getenv("ADMIN_API_KEY", "")
+    if x_user_key and user_key and hmac.compare_digest(x_user_key, user_key):
+        return "user"
+    if x_admin_key and admin_key and hmac.compare_digest(x_admin_key, admin_key):
+        return "admin"
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or missing user key")
+
+
+def _assess_risk(
+    engine: RiskEngine, *, caller: Caller, payload: ActionRequest, policy_decision: str,
+    policy_reasons: list[str], db_path: Path,
+) -> dict:
+    """Run the AI Risk Engine. Never raises: an engine failure is itself a risk signal."""
+    started = time.perf_counter()
+    intent_id = payload.intent_id
+    try:
+        quarantine = risk_store.active_quarantine(caller.agent_id, db_path=db_path)
+        if quarantine:
+            risk = {
+                "score": 1.0, "decision": DECISION_DENY, "reasons": ["agent_quarantined"],
+                "explanation": f"Agent is quarantined ({quarantine['reason']}) until an administrator releases it.",
+                "components": {}, "quarantine": False,
+            }
+        else:
+            intent, intent_error = risk_store.resolve_intent(intent_id, caller.agent_id, db_path=db_path)
+            history = risk_store.recent_history(
+                caller.agent_id, engine.config.anomaly.window_seconds, db_path=db_path
+            )
+            risk = engine.assess(
+                agent_id=caller.agent_id, action=payload.action, resource=payload.resource,
+                policy_decision=policy_decision, policy_reasons=policy_reasons, intent=intent,
+                intent_error=intent_error, history=history,
+            ).to_dict()
+            if intent:
+                risk["intent_text"] = intent["text"]
+    except Exception as exc:  # fail safe: an allow becomes a human decision
+        logger.error("Risk engine failed: %s", type(exc).__name__)
+        risk = {"score": 0.5, "decision": DECISION_APPROVAL_REQUIRED, "reasons": ["risk_engine_error"],
+                "explanation": "The risk engine failed, so a human must decide.", "components": {},
+                "quarantine": False}
+    risk["latency_ms"] = (time.perf_counter() - started) * 1000
+    return risk
+
+
+def _public_risk(risk: dict | None) -> dict | None:
+    if not risk:
+        return None
+    return {"score": risk["score"], "decision": risk["decision"], "reasons": risk["reasons"],
+            "explanation": risk["explanation"], "mode": risk.get("mode"),
+            "policy_decision": risk.get("policy_decision")}
+
+
 @app.post("/internal/actions")
 def internal_action_request(
     payload: ActionRequest,
@@ -831,33 +951,84 @@ def internal_action_request(
     db_path: Path = Depends(get_db_path),
     store: LeaseStore = Depends(get_lease_store),
     token_format: str = Depends(get_token_format),
+    engine: RiskEngine = Depends(get_risk_engine),
 ) -> JSONResponse:
-    """Turn a structured action request into a lease, a pending approval, or a denial."""
+    """Turn a structured action request into a lease, a pending approval, or a denial.
+
+    Order: gateway PDP verdict -> broker policy baseline (stricter wins) -> AI Risk
+    Engine (stricter wins again, in ``enforce`` mode). Nothing can loosen a deny.
+    """
     get_policy_config()  # fail with a configuration error before doing anything
     broker_view = evaluate(payload.action, payload.resource, PolicyConfig.from_env())
-    final = _combine(payload.verdict.decision, broker_view.decision)
-    reasons = sorted(set(payload.verdict.reasons) | set(broker_view.reasons)) if final != DECISION_ALLOW else ["read_in_scope"]
-    engine = f"{payload.verdict.engine}+broker"
+    policy_final = _combine(payload.verdict.decision, broker_view.decision)
+    policy_reasons = (
+        sorted(set(payload.verdict.reasons) | set(broker_view.reasons))
+        if policy_final != DECISION_ALLOW else ["read_in_scope"]
+    )
+    engine_name = f"{payload.verdict.engine}+broker"
+    final, reasons = policy_final, policy_reasons
+
+    mode = engine.config.mode
+    risk: dict | None = None
+    if mode != "off":
+        risk = _assess_risk(engine, caller=caller, payload=payload, policy_decision=policy_final,
+                            policy_reasons=policy_reasons, db_path=db_path)
+        risk["mode"] = mode
+        risk["policy_decision"] = policy_final
+        if mode == "enforce":
+            if risk.get("quarantine"):
+                try:
+                    risk_store.quarantine_agent(
+                        caller.agent_id, ",".join(risk["components"].get("anomaly", {}).get("signals", [])) or
+                        "anomalous_behavior", engine.config.quarantine_seconds, db_path=db_path,
+                    )
+                    metrics.AI_QUARANTINES.labels(SERVICE).inc()
+                except Exception as exc:
+                    logger.error("Quarantine write failed: %s", type(exc).__name__)
+            combined = stricter(policy_final, risk["decision"])
+            if combined != policy_final:
+                final = combined
+                base = [] if policy_final == DECISION_ALLOW else list(policy_reasons)
+                reasons = sorted(set(base) | set(risk["reasons"]))
+                engine_name = f"{payload.verdict.engine}+broker+ai"
+        metrics.AI_DECISIONS.labels(SERVICE, policy_final, risk["decision"], final).inc()
     metrics.POLICY_DECISIONS.labels(SERVICE, final, payload.verdict.engine).inc()
+
+    def log_risk(approval_id: str | None = None) -> None:
+        if risk is None:
+            return
+        try:
+            risk_store.record_assessment(
+                agent_id=caller.agent_id, intent_id=payload.intent_id, action=payload.action,
+                resource=payload.resource, policy_decision=policy_final, risk=risk, final_decision=final,
+                mode=mode, approval_id=approval_id, latency_ms=risk.get("latency_ms", 0.0), db_path=db_path,
+            )
+        except Exception as exc:
+            logger.error("Risk assessment log write failed: %s", type(exc).__name__)
+            raise
+
+    extra = {"risk": _public_risk(risk)} if risk is not None else {}
 
     try:
         if final == DECISION_DENY:
             record_decision(
                 agent_id=caller.agent_id, workload_id=caller.workload_id, action=payload.action,
-                resource=payload.resource, decision=final, reasons=reasons, engine=engine,
+                resource=payload.resource, decision=final, reasons=reasons, engine=engine_name,
                 db_path=db_path,
             )
+            log_risk()
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
-                content={"decision": DECISION_DENY, "reasons": reasons, "detail": "Access denied by policy"},
+                content={"decision": DECISION_DENY, "reasons": reasons, "detail": "Access denied by policy", **extra},
             )
 
         if final == DECISION_APPROVAL_REQUIRED:
             approval = create_approval(
                 agent_id=caller.agent_id, workload_id=caller.workload_id, action=payload.action,
-                resource=payload.resource, reasons=reasons, engine=engine, db_path=db_path,
+                resource=payload.resource, reasons=reasons, engine=engine_name, db_path=db_path,
                 ttl_seconds=_approval_ttl_seconds(),
             )
+            log_risk(approval["approval_id"])
             metrics.APPROVALS.labels(SERVICE, "requested").inc()
             return JSONResponse(
                 status_code=status.HTTP_202_ACCEPTED,
@@ -866,6 +1037,7 @@ def internal_action_request(
                     "reasons": reasons,
                     "approval_id": approval["approval_id"],
                     "expires_in": int(approval["expires_at"] - approval["created_at"]),
+                    **extra,
                 },
             )
 
@@ -874,7 +1046,7 @@ def internal_action_request(
             record_decision(
                 agent_id=caller.agent_id, workload_id=caller.workload_id, action=payload.action,
                 resource=payload.resource, decision=DECISION_DENY, reasons=["broker_baseline_denied"],
-                engine=engine, db_path=db_path,
+                engine=engine_name, db_path=db_path,
             )
             return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -883,9 +1055,10 @@ def internal_action_request(
             )
         record_decision(
             agent_id=caller.agent_id, workload_id=caller.workload_id, action=payload.action,
-            resource=payload.resource, decision=DECISION_ALLOW, reasons=reasons, engine=engine,
+            resource=payload.resource, decision=DECISION_ALLOW, reasons=reasons, engine=engine_name,
             db_path=db_path,
         )
+        log_risk()
         # Policy-approved request: an approved task with the lease's lifetime,
         # claimed immediately by the lease below.
         task = create_task(
@@ -897,6 +1070,10 @@ def internal_action_request(
             action=payload.action, resource=payload.resource, db_path=db_path, store=store,
             token_format=token_format,
         )
+        if payload.intent_id and risk is not None:
+            intent_ok, _ = risk_store.resolve_intent(payload.intent_id, caller.agent_id, db_path=db_path)
+            if intent_ok:
+                risk_store.link_lease(record["lease_id"], payload.intent_id, db_path=db_path)
     except HTTPException:
         raise
     except Exception as exc:
@@ -917,8 +1094,57 @@ def internal_action_request(
             "expires_in": LEASE_TTL_SECONDS,
             "lease_id": record["lease_id"],
             "task_id": task["task_id"],
+            **extra,
         },
     )
+
+
+# --- AI Risk Engine: intents, quarantine, assessments ---------------------------
+
+
+@app.post("/intents", status_code=status.HTTP_201_CREATED)
+def register_intent(
+    body: IntentCreateRequest,
+    created_by: str = Depends(authenticate_user),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    """Register the user's task for an agent; the agent sends the id with each action."""
+    return risk_store.create_intent(agent_id=body.agent_id, text=body.text, created_by=created_by,
+                                    ttl_seconds=body.ttl_seconds, db_path=db_path)
+
+
+@app.get("/risk/assessments")
+def admin_list_assessments(
+    limit: int = Query(50, ge=1, le=1000),
+    agent_id: str | None = Query(None, max_length=128),
+    _: None = Depends(authenticate_admin),
+    db_path: Path = Depends(get_db_path),
+) -> dict:
+    return {"assessments": risk_store.list_assessments(db_path=db_path, limit=limit, agent_id=agent_id)}
+
+
+@app.get("/risk/quarantines")
+def admin_list_quarantines(_: None = Depends(authenticate_admin), db_path: Path = Depends(get_db_path)) -> dict:
+    return {"quarantines": risk_store.list_quarantines(db_path=db_path)}
+
+
+@app.post("/risk/quarantines/{agent_id}/release")
+def admin_release_agent(agent_id: str, _: None = Depends(authenticate_admin),
+                        db_path: Path = Depends(get_db_path)) -> dict:
+    if not risk_store.release_agent(agent_id[:128], db_path=db_path):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Agent is not quarantined")
+    return {"agent_id": agent_id, "released": True}
+
+
+@app.get("/approvals/{approval_id}/brief")
+def admin_approval_brief(approval_id: str, _: None = Depends(authenticate_admin),
+                         db_path: Path = Depends(get_db_path)) -> dict:
+    """AI approval copilot: why this request needs a human, and what the engine recommends."""
+    a = risk_store.assessment_for_approval(approval_id, db_path=db_path)
+    if a is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No risk assessment for this approval")
+    return {"approval_id": approval_id, "risk_score": a["risk_score"], "brief": a["components"].get("brief"),
+            "explanation": a["explanation"], "reasons": a["reasons"]}
 
 
 def _approval_ttl_seconds() -> int:
@@ -1023,7 +1249,9 @@ def admin_verify_audit(
     with connect(db_path) as conn:
         audit = verify_table(conn, "audit_events")
         decisions = verify_table(conn, "decision_log")
-    return {"ok": audit.ok and decisions.ok, "audit_events": dict(audit), "decision_log": dict(decisions)}
+        risks = verify_table(conn, "risk_assessments")
+    return {"ok": audit.ok and decisions.ok and risks.ok, "audit_events": dict(audit),
+            "decision_log": dict(decisions), "risk_assessments": dict(risks)}
 
 
 @app.get("/audit/decisions")
@@ -1078,6 +1306,6 @@ def admin_export_audit(
     stamp = f"{int(time.time())}-{os.getpid()}"
     results = {}
     with connect(db_path) as conn:
-        for table in ("audit_events", "decision_log"):
+        for table in ("audit_events", "decision_log", "risk_assessments"):
             results[table] = export_jsonl(conn, export_dir / f"{table}-{stamp}.jsonl", table)
     return results

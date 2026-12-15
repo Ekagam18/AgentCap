@@ -55,6 +55,11 @@ KNOWN_EVENT_TYPES = frozenset(
         "approval_requested",
         "approval_granted",
         "approval_denied",
+        # AI Risk Engine
+        "intent_registered",
+        "content_injection_flagged",
+        "agent_quarantined",
+        "agent_released",
     }
 )
 
@@ -110,6 +115,11 @@ KNOWN_OUTCOMES = frozenset(
         "workload_mismatch",
         "signature_invalid",
         "not_executable",
+        # AI Risk Engine
+        "registered",
+        "flagged",
+        "quarantined",
+        "released",
     }
 )
 
@@ -444,6 +454,70 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         """
     )
     _init_authorization_schema(conn)
+    _init_risk_schema(conn)
+
+
+def _init_risk_schema(conn: sqlite3.Connection) -> None:
+    """Tables of the AI Risk Engine (see risk/ and broker/risk_store.py)."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS intents (
+            intent_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            text TEXT NOT NULL,
+            created_by TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL,
+            tainted_by TEXT
+        )
+        """
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS lease_intents (lease_id TEXT PRIMARY KEY, intent_id TEXT NOT NULL)"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS quarantines (
+            agent_id TEXT PRIMARY KEY,
+            reason TEXT NOT NULL,
+            since REAL NOT NULL,
+            until REAL NOT NULL,
+            released_at REAL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS risk_assessments (
+            assessment_id TEXT PRIMARY KEY,
+            timestamp REAL NOT NULL,
+            agent_id TEXT,
+            intent_id TEXT,
+            action TEXT,
+            resource TEXT,
+            policy_decision TEXT,
+            risk_decision TEXT,
+            final_decision TEXT,
+            mode TEXT,
+            risk_score REAL,
+            reasons TEXT,
+            explanation TEXT,
+            components TEXT,
+            approval_id TEXT,
+            latency_ms REAL,
+            chain_hash TEXT
+        )
+        """
+    )
+    for table in ("risk_assessments",):
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS prevent_{table}_update BEFORE UPDATE ON {table} "
+            f"BEGIN SELECT RAISE(FAIL, '{table} is append-only'); END;"
+        )
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS prevent_{table}_delete BEFORE DELETE ON {table} "
+            f"BEGIN SELECT RAISE(FAIL, '{table} is append-only'); END;"
+        )
 
 
 def _init_authorization_schema(conn: sqlite3.Connection) -> None:

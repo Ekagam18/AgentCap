@@ -62,7 +62,26 @@ DECISION_FIELDS = (
     "approval_id",
 )
 
-TABLE_FIELDS = {"audit_events": AUDIT_FIELDS, "decision_log": DECISION_FIELDS}
+RISK_FIELDS = (
+    "assessment_id",
+    "timestamp",
+    "agent_id",
+    "intent_id",
+    "action",
+    "resource",
+    "policy_decision",
+    "risk_decision",
+    "final_decision",
+    "mode",
+    "risk_score",
+    "reasons",
+    "explanation",
+    "components",
+    "approval_id",
+    "latency_ms",
+)
+
+TABLE_FIELDS = {"audit_events": AUDIT_FIELDS, "decision_log": DECISION_FIELDS, "risk_assessments": RISK_FIELDS}
 
 
 def canonical(record: dict[str, Any], fields: Iterable[str]) -> str:

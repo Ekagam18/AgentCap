@@ -91,6 +91,15 @@ spec:
                 secretKeyRef:
                   name: agentcap-admin
                   key: admin-api-key
+            # AI Risk Engine: key of the user side that registers intents (never mounted into agents)
+            - name: USER_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: agentcap-admin
+                  key: user-api-key
+                  optional: true
+            - name: RISK_ENGINE
+              value: enforce
             - name: GATEWAY_SHARED_SECRET
               valueFrom:
                 secretKeyRef:

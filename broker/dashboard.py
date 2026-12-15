@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from broker import risk_store
 from broker.approvals import list_approvals
 from broker.audit_chain import verify_table
 from broker.database import connect
@@ -70,12 +71,44 @@ def dashboard_snapshot(db_path: Path, limit: int = 50) -> dict[str, Any]:
             leases = []
         audit = verify_table(conn, "audit_events")
         dlog = verify_table(conn, "decision_log")
+        rlog = verify_table(conn, "risk_assessments")
+        ai_counts = {
+            "assessed": conn.execute("SELECT COUNT(*) FROM risk_assessments").fetchone()[0],
+            "ai_stopped": conn.execute(
+                "SELECT COUNT(*) FROM risk_assessments WHERE policy_decision = 'allow' AND final_decision != 'allow'"
+            ).fetchone()[0],
+            "ai_tightened": conn.execute(
+                "SELECT COUNT(*) FROM risk_assessments WHERE policy_decision != final_decision"
+            ).fetchone()[0],
+            "shadow_disagreements": conn.execute(
+                "SELECT COUNT(*) FROM risk_assessments WHERE mode = 'shadow' AND risk_decision != 'allow' "
+                "AND policy_decision = 'allow'"
+            ).fetchone()[0],
+            "injections_flagged": conn.execute(
+                "SELECT COUNT(*) FROM audit_events WHERE event_type = 'content_injection_flagged'"
+            ).fetchone()[0],
+        }
+        intents = {r[0]: r[1] for r in conn.execute("SELECT intent_id, text FROM intents").fetchall()}
+    assessments = risk_store.list_assessments(db_path=db_path, limit=min(limit, 40))
+    ai_rows = [
+        {
+            "timestamp": a["timestamp"], "agent_id": a["agent_id"], "action": a["action"], "resource": a["resource"],
+            "intent": intents.get(a["intent_id"] or "", None), "policy": a["policy_decision"],
+            "ai": a["risk_decision"], "final": a["final_decision"], "mode": a["mode"], "score": a["risk_score"],
+            "reasons": a["reasons"], "explanation": a["explanation"], "approval_id": a["approval_id"],
+            "latency_ms": a["latency_ms"],
+        }
+        for a in assessments
+    ]
+    briefs = {a["approval_id"]: (a["components"] or {}).get("brief") for a in assessments if a["approval_id"]}
+    quarantines = risk_store.list_quarantines(db_path=db_path)
     approvals = list_approvals(None, db_path=db_path, limit=20)
     public_approvals = [
         {
             "approval_id": a["approval_id"], "status": a["status"], "action": a["action"],
             "resource": a["resource"], "reasons": a["reasons"], "agent_id": a["agent_id"],
             "created_at": a["created_at"], "expires_at": a["expires_at"], "decided_by": a.get("decided_by"),
+            "ai_brief": briefs.get(a["approval_id"]) or _brief(db_path, a["approval_id"]),
         }
         for a in approvals
     ]
@@ -87,13 +120,27 @@ def dashboard_snapshot(db_path: Path, limit: int = 50) -> dict[str, Any]:
             "active_leases": active,
             "pending_approvals": sum(1 for a in approvals if a["status"] == "pending"),
         },
-        "audit": {"ok": audit.ok and dlog.ok, "audit_events": dict(audit), "decision_log": dict(dlog)},
+        "audit": {"ok": audit.ok and dlog.ok and rlog.ok, "audit_events": dict(audit), "decision_log": dict(dlog),
+                  "risk_assessments": dict(rlog)},
+        "ai": {"counts": {**ai_counts, "quarantined": sum(1 for q in quarantines if q["active"])},
+               "assessments": ai_rows, "quarantines": quarantines, "mode": _risk_mode()},
         "decisions": decisions,
         "events": events,
         "approvals": public_approvals,
         "leases": leases,
         "lease_ttl_seconds": _lease_ttl(),
     }
+
+
+def _brief(db_path: Path, approval_id: str) -> str | None:
+    a = risk_store.assessment_for_approval(approval_id, db_path=db_path)
+    return (a["components"] or {}).get("brief") if a else None
+
+
+def _risk_mode() -> str:
+    from risk.engine import RiskConfig
+
+    return RiskConfig.from_env().mode
 
 
 def _lease_ttl() -> int | None:
@@ -123,7 +170,7 @@ table{width:100%;border-collapse:collapse;font-size:12.5px}th,td{text-align:left
 th{color:var(--muted);font-weight:600;position:sticky;top:0;background:var(--panel)}
 td.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;overflow-wrap:anywhere;min-width:280px}
 .pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11.5px;font-weight:600}
-.allow,.ok,.approved,.active,.consumed,.lease_issued,.lease_consumed,.s3_execution_succeeded,.success{background:#12361f;color:var(--ok)}
+.allow,.ok,.approved,.released,.active,.consumed,.lease_issued,.lease_consumed,.s3_execution_succeeded,.success{background:#12361f;color:var(--ok)}
 .deny,.denied,.fail,.lease_denied,.lease_execution_rejected,.s3_execution_failed,.lease_expired,.rejected,.failure,.expired{background:#3d1416;color:var(--bad)}
 .approval_required,.pending{background:#3a2c0b;color:var(--warn)}
 .other{background:#0c2d4d;color:var(--info)}
@@ -139,7 +186,9 @@ tr.new{animation:flash 1.5s}@keyframes flash{from{background:#1f3a5f}to{backgrou
 <div id="status">connecting...</div></header>
 <main>
 <div class="cards" id="cards"></div>
-<section><h2>Pending approvals</h2><div id="approvals"></div></section>
+<section><h2>AI Risk Engine &mdash; policy alone vs with AI <span id="aimode"></span></h2><div id="ai"></div></section>
+<section><h2>Pending approvals (with AI copilot brief)</h2><div id="approvals"></div></section>
+<section><h2>Quarantined agents (anomaly detection)</h2><div id="quar"></div></section>
 <div class="grid2">
 <section><h2>Leases (one-use, short-lived)</h2><div id="leases"></div></section>
 <section><h2>Policy decisions (live)</h2><div id="decisions"></div></section>
@@ -163,6 +212,11 @@ async function decide(id,ok){
   if(!r.ok) alert("Failed: HTTP "+r.status); tick();
 }
 window.__decide=decide;
+async function release(agent){
+  const r=await fetch(`/risk/quarantines/${encodeURIComponent(agent)}/release`,{method:"POST",headers:{"X-Admin-Key":key}});
+  if(!r.ok) alert("Failed: HTTP "+r.status); tick();
+}
+window.__release=release;
 function left(ts){if(!ts)return"";const s=Math.floor(ts-Date.now()/1000);if(s<=0)return"expired";return Math.floor(s/60)+"m "+(s%60)+"s left";}
 function card(label,val,cls){return `<div class="card"><small>${esc(label)}</small><b style="color:var(--${cls||"text"})">${esc(val)}</b></div>`}
 function render(d){
@@ -171,9 +225,16 @@ function render(d){
    +card("Pending approvals",d.counts.pending_approvals,"warn")+card("Active leases",d.counts.active_leases==null?"redis":d.counts.active_leases,"info")
    +card("Leases issued",ec.lease_issued||0,"info")+card("Leases consumed",ec.lease_consumed||0,"ok")
    +card("Rejected / replay / expired",(ec.lease_execution_rejected||0)+(ec.lease_denied||0)+(ec.lease_expired||0),"bad")
-   +card("S3 reads OK",ec.s3_execution_succeeded||0,"ok")+card("Audit chain",d.audit.ok?"INTACT":"TAMPERED",d.audit.ok?"ok":"bad");
+   +card("S3 reads OK",ec.s3_execution_succeeded||0,"ok")+card("Audit chain",d.audit.ok?"INTACT":"TAMPERED",d.audit.ok?"ok":"bad")
+   +card("AI: policy allowed, AI stopped",d.ai.counts.ai_stopped,"info")+card("AI: injections flagged",d.ai.counts.injections_flagged,"warn")
+   +card("AI: agents quarantined",d.ai.counts.quarantined,"bad")+(d.ai.mode==="shadow"?card("Shadow: AI would stop",d.ai.counts.shadow_disagreements,"warn"):"");
+  $("aimode").textContent="(mode: "+d.ai.mode+")";
+  const ar=d.ai.assessments||[];
+  $("ai").innerHTML=ar.length?`<table><tr><th>Time</th><th>User task (intent)</th><th>Agent asked for</th><th>Policy alone</th><th>AI</th><th>Final</th><th>Risk</th><th>Why</th></tr>${ar.map(x=>`<tr><td>${t(x.timestamp)}</td><td>${x.intent?esc(x.intent):"<i>none</i>"}</td><td>${esc(x.action)}<br><small class="mono">${esc(x.resource)}</small></td><td>${pill(x.policy)}</td><td>${pill(x.ai)}</td><td>${pill(x.final)}${x.policy!==x.final?" &#9888;":""}</td><td>${Number(x.score).toFixed(2)}</td><td>${esc(x.explanation)}<br><small>${esc((x.reasons||[]).join(", "))} &middot; ${Number(x.latency_ms).toFixed(1)} ms</small></td></tr>`).join("")}</table>`:`<div class="empty">No AI assessments yet. Run: python -m agent demo-ai</div>`;
+  const qs=d.ai.quarantines||[];
+  $("quar").innerHTML=qs.length?`<table><tr><th>Agent</th><th>Status</th><th>Signals</th><th>Since</th><th></th></tr>${qs.map(q=>`<tr><td>${esc(q.agent_id)}</td><td>${pill(q.active?"deny":"released")}</td><td>${esc(q.reason)}</td><td>${t(q.since)}</td><td>${q.active?`<button class="ap" onclick="__release('${esc(q.agent_id)}')">Release</button>`:""}</td></tr>`).join("")}</table>`:`<div class="empty">No agent is quarantined.</div>`;
   const ap=d.approvals;
-  $("approvals").innerHTML=ap.length?`<table><tr><th>Time</th><th>Status</th><th>Action</th><th>Resource</th><th>Reasons</th><th>Approval window</th><th>Agent</th><th></th></tr>${ap.map(a=>`<tr><td>${t(a.created_at)}</td><td>${pill(a.status)}</td><td>${esc(a.action)}</td><td class="mono">${esc(a.resource)}</td><td>${esc((a.reasons||[]).join(", "))}</td><td>${left(a.expires_at)}</td><td>${esc(a.agent_id)}</td><td>${a.status==="pending"?`<button class="ap" onclick="__decide('${esc(a.approval_id)}',true)">Approve</button> <button class="dn" onclick="__decide('${esc(a.approval_id)}',false)">Deny</button>`:esc(a.decided_by||"")}</td></tr>`).join("")}</table>`:`<div class="empty">No approval requests yet.</div>`;
+  $("approvals").innerHTML=ap.length?`<table><tr><th>Time</th><th>Status</th><th>Action</th><th>Resource</th><th>Reasons</th><th>AI copilot</th><th>Approval window</th><th>Agent</th><th></th></tr>${ap.map(a=>`<tr><td>${t(a.created_at)}</td><td>${pill(a.status)}</td><td>${esc(a.action)}</td><td class="mono">${esc(a.resource)}</td><td>${esc((a.reasons||[]).join(", "))}</td><td style="min-width:260px">${esc(a.ai_brief||"")}</td><td>${left(a.expires_at)}</td><td>${esc(a.agent_id)}</td><td>${a.status==="pending"?`<button class="ap" onclick="__decide('${esc(a.approval_id)}',true)">Approve</button> <button class="dn" onclick="__decide('${esc(a.approval_id)}',false)">Deny</button>`:esc(a.decided_by||"")}</td></tr>`).join("")}</table>`:`<div class="empty">No approval requests yet.</div>`;
   const ls=d.leases||[];
   $("leases").innerHTML=`<div class="empty" style="text-align:left">Every allowed action gets its own lease, valid ${esc(d.lease_ttl_seconds||60)}s and usable once. The agent spends it at once, so most show <b>consumed</b>.</div>`+(ls.length?`<table><tr><th>Lease</th><th>Status</th><th>Action</th><th>Resource</th><th>Expires</th><th>Time left</th><th>Agent</th></tr>${ls.map(l=>`<tr><td class="mono">${esc(l.lease_id)}</td><td>${pill(l.status)}</td><td>${esc(l.action)}</td><td class="mono">${esc(l.resource)}</td><td>${t(l.expires_at)}</td><td>${l.status==="active"?left(l.expires_at):"-"}</td><td>${esc(l.agent_id)}</td></tr>`).join("")}</table>`:"");
   $("decisions").innerHTML=d.decisions.length?`<table><tr><th>Time</th><th>Decision</th><th>Action</th><th>Resource</th><th>Reasons</th><th>Agent / pod</th></tr>${d.decisions.map(x=>{const k=x.timestamp+x.action+x.resource;const n=!first&&!seen.d.has(k);seen.d.add(k);return `<tr class="${n?"new":""}"><td>${t(x.timestamp)}</td><td>${pill(x.decision)}</td><td>${esc(x.action)}</td><td class="mono">${esc(x.resource)}</td><td>${esc(x.reasons)}</td><td>${esc(x.agent_id)}<br><small>${esc(x.workload_id)}</small></td></tr>`}).join("")}</table>`:`<div class="empty">No decisions yet. Run: python -m agent ask "Get q3-report.pdf from S3"</div>`;
