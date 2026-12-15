@@ -1,0 +1,15 @@
+#cloud-config
+# Ubuntu VM for AgentCap live testing (Multipass, or any cloud that accepts cloud-init).
+#   multipass launch 24.04 --name agentcap --cpus 2 --memory 4G --disk 20G --cloud-init deploy/vm/cloud-init.yaml
+# Then copy or mount the repository and run ./scripts/vm_provision.sh (see docs/vm-testing.md).
+package_update: true
+packages:
+  - python3
+  - python3-venv
+  - python3-pip
+  - git
+  - curl
+  - ca-certificates
+  - jq
+  - make
+final_message: "AgentCap VM base ready after $UPTIME s. Next: mount the repo and run ./scripts/vm_provision.sh"
