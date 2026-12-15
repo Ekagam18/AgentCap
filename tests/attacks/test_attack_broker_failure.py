@@ -101,4 +101,4 @@ def test_successful_execution_never_returns_credentials(control_plane):
     res = cp.execute(token)
     assert res.status_code == 200
     _no_creds(res)
-    assert set(res.json()) == {"content_base64", "content_length", "content_type", "etag"}
+    assert set(res.json()) == {"content_base64", "content_length", "content_type", "etag", "content_risk"}
