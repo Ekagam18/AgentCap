@@ -14,7 +14,8 @@ apply() { kubectl apply -f -; }
 python3 scripts/gen_secrets.py
 kubectl apply -f deploy/k8s/base/namespaces.yaml
 
-kubectl -n $SYS create secret generic agentcap-admin --from-file=admin-api-key=$S/admin-api-key --dry-run=client -o yaml | apply
+kubectl -n $SYS create secret generic agentcap-admin --from-file=admin-api-key=$S/admin-api-key \
+  --from-file=user-api-key=$S/user-api-key --dry-run=client -o yaml | apply
 kubectl -n $SYS create secret generic agentcap-internal --from-file=gateway-shared-secret=$S/gateway-shared-secret --dry-run=client -o yaml | apply
 kubectl -n $SYS create secret generic agentcap-redis --from-file=password=$S/redis-password --dry-run=client -o yaml | apply
 kubectl -n $SYS create secret generic agentcap-agent-keyring --from-file=agent-keyring.json=$S/agent-keyring.json --dry-run=client -o yaml | apply
