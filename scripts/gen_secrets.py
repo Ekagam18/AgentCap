@@ -7,6 +7,7 @@
 
 Files:
   admin-api-key, gateway-shared-secret, redis-password, workload-dev-secret
+  user-api-key              key of the *user side* that registers intents (AI Risk Engine); never given to agents
   agent-<id>.key            plaintext agent key (mounted only into that agent)
   agent-keyring.json        sha256 digests only (mounted into gateway and broker)
   lease-signing.pem/.pub.pem  Ed25519 lease signing key pair
@@ -160,13 +161,16 @@ def main() -> int:
         return 0
 
     if (out / "admin-api-key").exists() and not args.force:
+        if not (out / "user-api-key").exists():  # added with the AI Risk Engine
+            write(out / "user-api-key", token())
+            print(f"added user-api-key to {out}")
         if tls_needs_upgrade(out):
             gen_tls(out)
             print(f"regenerated TLS certificates in {out} (needed by Python 3.13+)")
             return 0
         print(f"{out} already populated (use --force to regenerate, or the --rotate-* options)")
         return 0
-    for name in ("admin-api-key", "gateway-shared-secret", "redis-password", "workload-dev-secret"):
+    for name in ("admin-api-key", "gateway-shared-secret", "redis-password", "workload-dev-secret", "user-api-key"):
         write(out / name, token())
     gen_ed25519(out)
     gen_tls(out)
