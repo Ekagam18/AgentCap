@@ -39,6 +39,24 @@ jobs:
       - name: Run test suite (includes in-process attack suite and Rego/Python parity)
         run: python -m pytest -q
 
+      - name: AI Risk Engine evaluation (policy only vs policy + AI)
+        run: python scripts/evaluate_ai.py
+
+      - name: End-to-end smoke test (real local stack with OPA)
+        run: ./scripts/smoke_test.sh
+
+  install:
+    name: install script (clean machine)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: ./scripts/install.sh --with-opa
+      - run: .venv/bin/python -m agent llm-check
+
   policy:
     name: opa test
     runs-on: ubuntu-latest
@@ -86,7 +104,17 @@ jobs:
           context: .
           file: deploy/docker/${{ matrix.image }}.Dockerfile
           push: false
+          load: true
           tags: agentcap/${{ matrix.image }}:ci
+      - name: Image contains every module it needs
+        if: matrix.image != 'enforcer'
+        run: |
+          case "${{ matrix.image }}" in
+            broker)  mod="broker.main" ;;
+            gateway) mod="gateway.main" ;;
+            agent)   mod="agent.__main__" ;;
+          esac
+          docker run --rm agentcap/${{ matrix.image }}:ci python -c "import $mod; print('imports OK')"
 
   kind-e2e:
     name: kind end-to-end + live attacks
