@@ -73,7 +73,7 @@ fooled agent can only do what the policy allows, one action at a time, and every
 | **NetworkPolicies / Calico** | Pod-level firewall: the agent may only talk to the gateway. |
 | **Kubernetes TokenReview** | Proves which pod (namespace, service account, pod UID) is calling. |
 | **pytest, fakeredis, ruff** | Test suite (unit, end-to-end, attack tests), Redis fake, linter. |
-| **LLM API (OpenAI-compatible)** | Optional planner that understands free-form English; `tools` or `json` mode. |
+| **LLM API (any provider)** | Optional planner that understands free-form English (`tools` or `json` mode) and optional AI risk judge. OpenAI, Anthropic, OpenRouter, Gemini, Groq, Mistral, DeepSeek, xAI, Together, Fireworks, Perplexity, Azure, Ollama, LM Studio, vLLM; provider and model detected automatically (`shared/llm.py`, [llm-providers.md](llm-providers.md)). |
 
 # 3. Architecture components
 
@@ -129,7 +129,7 @@ fooled agent can only do what the policy allows, one action at a time, and every
 |---|---|
 | `__main__.py` | CLI: `ask`, `demo-injection`, `approval`, `run-approved`, `--save`, `--json`. |
 | `client.py` | `AgentCapClient`: talks to the gateway, requests actions, spends leases without ever exposing the lease token. |
-| `planner.py` | `RuleBasedPlanner` (offline keywords), `LLMPlanner` (OpenAI-compatible, tools or JSON mode), intent fallback that maps plain English to known files, and `answer()` which answers from allowed files only. |
+| `planner.py` | `RuleBasedPlanner` (offline keywords), `LLMPlanner` (any provider via `shared/llm.py`, tools or JSON mode), intent fallback that maps plain English to known files, and `answer()` which answers from allowed files only. |
 | `runtime.py` | Plan -> ask AgentCap -> act -> read results loop; credential check; report with content, lease TTL and AI answer. |
 | `tools.py` | Tool definitions (`s3_get_object`, `s3_put_object`, `s3_delete_object`, `s3_delete_bucket`) and request builder. |
 | `demo.py` | The prompt-injection demo scenario and its expected outcomes. |
@@ -194,7 +194,11 @@ fooled agent can only do what the policy allows, one action at a time, and every
 | `gen_secrets.py` | Creates `deploy/.secrets/`: TLS certs, agent/admin/internal keys, lease signing key (`make secrets`). |
 | `local_up.sh` | Starts moto, seeds the bucket, starts broker + gateway locally; picks port 8100 if 8000 is busy; prints the dashboard link. |
 | `agent_env.sh` | Sets the agent terminal: API key, gateway URL, CA cert, bucket, file catalog; no AWS credentials. |
-| `use_llm.sh` | Switches the agent to an LLM planner (any OpenAI-compatible API, settings in `deploy/.secrets/`). |
+| `use_llm.sh` | Switches the agent to an LLM planner (provider key from `.env`/environment, or any OpenAI-compatible URL in `deploy/.secrets/llm.env`). |
+| `install.sh` | One-command install (venv, dependencies, secrets, `.env`, optional OPA, optional tests). See `INSTALL.md`. |
+| `smoke_test.sh` | Starts the real local stack, runs 19 end-to-end checks, stops it (`SMOKE_LLM=1` adds live LLM checks). |
+| `vm_provision.sh` | Prepares a fresh Ubuntu VM (add `--k8s` for Docker, kind, kubectl). See `docs/vm-testing.md`. |
+| `load_env.py` | Reads the safe subset of `.env` (LLM and AI settings only) for the scripts. |
 | `seed_demo_bucket.py` | Puts demo files into `agentcap-demo` (q2/q3 reports, salaries, prod credentials). |
 | `audit_tool.py` | `verify`, `export --out DIR`, `verify-file` for the audit chain. |
 | `demo.sh`, `run_attacks.sh` | Cluster demo and live attack runner. |
@@ -405,7 +409,8 @@ eBPF by hand: `make bpf`, then `enforcer/scripts/attach.sh` / `detach.sh`; witho
 | 5000 | moto (fake S3/STS) |
 
 Main agent variables: `AGENT_API_KEY`, `AGENT_GATEWAY_URL`, `AGENT_DEFAULT_BUCKET`, `AGENT_DEFAULT_PREFIX`,
-`AGENT_FILE_CATALOG`, `AGENT_PLANNER` (`rule`/`llm`), `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `AGENT_LLM_MODEL`,
+`AGENT_FILE_CATALOG`, `AGENT_PLANNER` (`rule`/`llm`), `AGENTCAP_LLM_PROVIDER`, `AGENTCAP_LLM_MODEL`, one provider key
+(`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, ...; see llm-providers.md), `AGENT_LLM_MODEL`,
 `AGENT_LLM_MODE` (`tools`/`json`), `AGENT_LLM_TIMEOUT`, `AGENT_LLM_DEBUG=1` (print raw LLM reply).
 
 # 12. Troubleshooting
@@ -416,7 +421,7 @@ Main agent variables: `AGENT_API_KEY`, `AGENT_GATEWAY_URL`, `AGENT_DEFAULT_BUCKE
 | TLS / certificate error on Python 3.13 | Re-run `python scripts/gen_secrets.py` (certificates now include the required extensions). |
 | Dashboard says "admin key rejected" | Open the link printed by `local_up.sh`, or paste `deploy/.secrets/admin-api-key`. |
 | `no action planned` | Name a file, or use the LLM planner; run with `AGENT_LLM_DEBUG=1` to see the model reply. |
-| LLM check HTTP 401 | Wrong API key in `deploy/.secrets/llm-api-key`. |
+| LLM check HTTP 401 | Wrong API key (`.env` or `deploy/.secrets/llm-api-key`). Run `python -m agent llm-check --live`. |
 | `run-approved` exit 4 | Still pending: approve it on the dashboard. |
 | `run-approved` 409 | That approval was already used; ask again for a new one. |
 | Nothing on the dashboard | The request never reached AgentCap (planner made no action) or the broker was restarted with a fresh DB. |
