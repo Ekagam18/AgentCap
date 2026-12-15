@@ -4,10 +4,16 @@
 #   ./scripts/local_up.sh            # Ctrl-C stops everything
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Optional settings from .env (LLM provider keys, RISK_* options). Only that safe subset
+# is read, so keys and secrets always come from deploy/.secrets/.
+eval "$(python3 scripts/load_env.py)"
 python3 scripts/gen_secrets.py >/dev/null
 S=deploy/.secrets
 export ALLOWED_S3_BUCKET=agentcap-demo ALLOWED_S3_PREFIX=reports/ SENSITIVE_S3_PREFIXES=reports/confidential/
 export ADMIN_API_KEY=$(cat $S/admin-api-key) GATEWAY_SHARED_SECRET=$(cat $S/gateway-shared-secret)
+export USER_API_KEY=$(cat $S/user-api-key) RISK_ENGINE=${RISK_ENGINE:-enforce}
+# Demo-friendly rate limit (production default is 60/min, burst 20).
+export RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-300} RATE_LIMIT_BURST=${RATE_LIMIT_BURST:-100}
 export AGENT_KEYS_FILE=$S/agent-keyring.json LEASE_SIGNING_KEY_FILE=$S/lease-signing.pem
 export LEASE_PUBLIC_KEY_FILE=$S/lease-signing.pub.pem WORKLOAD_IDENTITY_MODE=dev
 export WORKLOAD_DEV_SECRET=$(cat $S/workload-dev-secret) BROKER_REQUIRE_GATEWAY=true LEASE_REQUIRE_SIGNED=true
@@ -63,8 +69,13 @@ AgentCap is running. In another shell (no AWS variables set!):
   export AGENT_API_KEY=\$(cat $S/agent-agent-1.key)
   export WORKLOAD_DEV_SECRET=\$(cat $S/workload-dev-secret)
   export AGENT_WORKLOAD_TOKEN=\$(python scripts/issue_workload_token.py)
+  # user side of the AI Risk Engine (registers the task; in production the chat app holds this key)
+  export AGENTCAP_INTENT_URL=$BURL AGENTCAP_USER_KEY=\$(cat $S/user-api-key) AGENT_ID=agent-1
   python -m agent ask "Get q3-report.pdf from S3"
   python -m agent demo-injection
+  python -m agent demo-ai            # policy alone vs with AI, live
+
+AI Risk Engine mode: RISK_ENGINE=$RISK_ENGINE (restart with RISK_ENGINE=off or shadow to compare)
 
 Admin: curl -s -H "X-Admin-Key: \$(cat $S/admin-api-key)" $BURL/approvals
 
